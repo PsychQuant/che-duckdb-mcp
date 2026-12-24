@@ -176,7 +176,7 @@ id,name
 1. **查詢工具只讀取**：`db_query` 與 `db_describe` 一次只執行一個敘述，而且只執行會讀取的敘述，與資料庫是否以唯讀模式開啟無關。由 DuckDB 的 parser 判斷這段文字是什麼敘述、用到哪些函式、資料表、檢視表與巨集（包含它們的定義裡用到的），並在唯讀交易裡執行，執行完一律 rollback。
    - 可以執行：`SELECT`、`WITH`、`FROM`、`VALUES`、`SHOW`、`DESCRIBE`、`SUMMARIZE`、有 `IN` 清單的 `PIVOT`、對以上敘述的 `EXPLAIN`，以及這些 PRAGMA：`collations`、`database_list`、`database_size`、`metadata_info`、`platform`、`show`、`show_databases`、`show_tables`、`show_tables_expanded`、`table_info`、`user_agent`、`version`。可以讀取 CSV、Parquet 等檔案。
    - 拒絕執行：一次多個敘述，以及任何會改動資料、設定、附加的資料庫、extension 或檔案的敘述，例如 `COPY … TO`、`EXPORT`、`ATTACH`、`SET`、`nextval`、`enable_logging()`，經由檢視表或巨集呼叫也一樣。這些請用 `db_execute`。
-   - 可能只是讀取、但執行前無法檢查，所以也拒絕：`query('…')`、`json_serialize_plan('…')`、沒有 `IN` 清單的 `PIVOT`、其他 PRAGMA、對會被拒絕的對象下 `DESCRIBE` 或 `EXPLAIN`（把名稱交給 `db_describe` 仍可看到欄位）、其他 client 不經 SQL 建立的檢視表；資料庫裡有會被拒絕的檢視表或資料表時，還包括名稱不是直接寫出來的 `query_table()`，以及用到它的內建巨集，例如 `histogram()`。
+   - 可能只是讀取、但執行前無法檢查，所以也拒絕：`query('…')`、`json_serialize_plan('…')`、沒有 `IN` 清單的 `PIVOT`、其他 PRAGMA、對會被拒絕的對象下 `DESCRIBE` 或 `EXPLAIN`（把名稱交給 `db_describe` 仍可看到欄位）、其他 client 不經 SQL 建立的檢視表；資料庫裡有會被拒絕的檢視表或資料表時，還包括名稱不是直接寫出來的 `query_table()`，以及用到它的內建巨集，例如 `histogram()`。有副作用的巨集若與內建函式同名，所有查詢都會拒絕，因為 DuckDB 在任何查詢裡都可能自己呼叫它。
    - `read_csv(…, store_rejects = true)` 寫入的資料表在呼叫結束後不會留下；要保留請用 `db_execute` 執行。
    - 以 `db_execute` 開啟的交易還沒結束時，`db_query` 在該交易內讀取。
 2. **列數上限**：`db_query` 最多返回 `limit` 列（預設 1000），敘述自己有 `LIMIT` 時也一樣。兩個欄位同名時，DuckDB 可能替第二個加上後綴（`a`、`a_1`）。

@@ -51,5 +51,10 @@ extension DatabaseManager {
         try await query(sql).rows.first?.first ?? nil
     }
 
+    /// Asked through `execute`, because `query` is what is tested.
+    func loggingIsOff() async throws -> Bool {
+        try await execute("SELECT 1 FROM duckdb_settings() WHERE name = 'enable_logging' AND value::VARCHAR IN ('0', 'false')") == 1
+    }
+
     func rowsInT() async throws -> String? { try await scalar("SELECT count(*) FROM t") }
 }

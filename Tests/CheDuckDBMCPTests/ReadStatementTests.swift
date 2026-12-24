@@ -57,7 +57,7 @@ struct ReadStatementTests {
             #expect(try await manager.describeTable(table).map { "\($0.name) \($0.type)" } == ["a INTEGER", "b VARCHAR"])
         }
         #expect(try await manager.describeTable("'\(db.file("rows.csv"))'").map { "\($0.name) \($0.type)" } == ["a BIGINT", "b VARCHAR"])
-        for query in ["SELECT * FROM t", "SELECT * FROM t;", "SELECT * FROM t -- c", "FROM t", "WITH w AS (FROM t) FROM w"] {
+        for query in ["SELECT * FROM t", "SELECT * FROM t;", "SELECT * FROM t -- c", "SELECT * FROM t; -- c", "FROM t; /* c */", "FROM t", "WITH w AS (FROM t) FROM w"] {
             #expect(try await manager.describeQuery(query).map { "\($0.name) \($0.type)" } == ["a INTEGER", "b VARCHAR"])
         }
     }

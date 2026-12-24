@@ -80,26 +80,29 @@ struct ReadOnlyGuard {
     /// The name, type and nullability of the columns of a table or view as the catalog has them, without planning a view;
     /// empty when `table` is not the name of one.
     func columnsInCatalog(of table: String) throws -> [[String?]] {
-        guard (try? isOneQuery("TABLE \(table)")) == true else { return [] }
-        return try connection.textRows("""
-            WITH names AS (
-                SELECT system.main.json_extract_string(system.main.json_serialize_sql($1::VARCHAR), [
-                    '$.statements[0].node.from_table.table_name', '$.statements[0].node.from_table.schema_name',
-                    '$.statements[0].node.from_table.catalog_name']) AS name
-            ), found AS (
-                SELECT columns.*, system.main.dense_rank() OVER (ORDER BY database_name <> 'temp', database_name, schema_name) AS place
-                FROM system.main.duckdb_columns() AS columns, names
-                WHERE system.main.lower(table_name) = system.main.lower(name[1]) AND CASE
-                    WHEN name[3] <> '' THEN database_name = name[3] AND schema_name = name[2]
-                    WHEN database_name IN ('temp', system.main.current_database()) AND name[2] = schema_name THEN true
-                    WHEN name[2] <> '' THEN database_name = name[2] AND schema_name = 'main'
-                    ELSE database_name = 'temp'
-                        OR (database_name = system.main.current_database() AND schema_name = system.main.current_schema())
-                    END
-            )
-            SELECT column_name, data_type, CASE WHEN is_nullable THEN 'YES' ELSE 'NO' END FROM found
-            WHERE place = 1 ORDER BY column_index
-            """, text: "TABLE \(table)")
+        guard (try? isOneQuery("TABLE \(table)")) == true, let name = try SideEffects.parser.get().textRows("""
+            SELECT part->>'table_name', part->>'schema_name', part->>'catalog_name'
+            FROM (SELECT json_extract(json_serialize_sql($1::VARCHAR), '$.statements[0].node.from_table') AS part)
+            WHERE part->>'type' = 'BASE_TABLE'
+            """, text: "TABLE \(table)").first?.map({ SideEffects.folded($0 ?? "") })
+        else { return [] }
+        let columns = try connection.textRows("""
+            SELECT database_name, schema_name, table_name, column_name, data_type, CASE WHEN is_nullable THEN 'YES' ELSE 'NO' END,
+                system.main.current_database()::VARCHAR, system.main.current_schema()::VARCHAR
+            FROM system.main.duckdb_columns() ORDER BY table_oid, column_index
+            """)
+        /// The columns of the table with this name in a schema.
+        func find(_ database: String?, _ schema: String?) -> [[String?]] {
+            columns.filter { row in
+                let place = row.map { SideEffects.folded($0 ?? "") }
+                return place[2] == name[0] && place[0] == (database ?? place[6]) && place[1] == (schema ?? place[7])
+            }.map { Array($0[3...5]) }
+        }
+        let schema = name[1], catalog = name[2]
+        let places: [(String?, String?)] = if !catalog.isEmpty { [(catalog, schema)] }
+            else if !schema.isEmpty { [("temp", schema), (nil, schema), (schema, "main")] }
+            else { [("temp", "main"), (nil, nil)] }
+        return places.lazy.map(find).first { !$0.isEmpty } ?? []
     }
 
     /// Prepared, not passed to `query`, which would run a second statement.
@@ -127,16 +130,15 @@ struct ReadOnlyGuard {
 
     /// Whether the text is exactly one query. Nothing but the parser sees the text. Throws the parser's message when the
     /// text is not SQL.
-    private func isOneQuery(_ sql: String) throws -> Bool {
+    func isOneQuery(_ sql: String) throws -> Bool {
         // DuckDB reads a statement only up to this character.
         guard !sql.utf8.contains(0) else { throw DatabaseError.queryFailed("The text contains a NUL character") }
         // The parser writes queries as JSON and refuses every other type of statement, and a query that changes data in a
-        // common table expression. The functions are qualified because the opened file can have macros of these names.
-        let answer = try connection.textRows("""
-            SELECT system.main.json_array_length(answer, '$.statements')::VARCHAR,
-                   system.main.json_extract_string(answer, '$.error_type'),
-                   system.main.json_extract_string(answer, '$.error_message')
-            FROM (SELECT system.main.json_serialize_sql($1::VARCHAR) AS answer)
+        // common table expression.
+        let answer = try SideEffects.parser.get().textRows("""
+            SELECT json_array_length(answer, '$.statements')::VARCHAR,
+                   json_extract_string(answer, '$.error_type'), json_extract_string(answer, '$.error_message')
+            FROM (SELECT json_serialize_sql($1::VARCHAR) AS answer)
             """, text: sql)[0]
         if let type = answer[1], ["parser", "syntax"].contains(type) {
             throw DatabaseError.queryFailed("Parser Error: \(answer[2] ?? "")")

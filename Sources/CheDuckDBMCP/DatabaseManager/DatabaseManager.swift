@@ -273,7 +273,13 @@ public actor DatabaseManager {
     /// - Parameter query: SQL query
     /// - Returns: Column information for the result
     public func describeQuery(_ query: String) async throws -> [ColumnInfo] {
-        try describe("DESCRIBE (\n\(ReadOnlyGuard.withoutTerminator(query))\n)")
+        do {
+            return try describe("DESCRIBE (\n\(ReadOnlyGuard.withoutTerminator(query))\n)")
+        } catch let error as DatabaseError {
+            // A comment after the semicolon does not fit into the parentheses. Without them a name is a table, not a query.
+            guard try read({ (try? $0.isOneQuery(query)) == true }), let columns = try? describe("DESCRIBE \(query)") else { throw error }
+            return columns
+        }
     }
 
     private func describe(_ sql: String) throws -> [ColumnInfo] {

@@ -118,16 +118,15 @@ struct RefusedStatementTests {
         "EXPLAIN ANALYZE SELECT * FROM enable_logging()",
         "SUMMARIZE SELECT * FROM enable_logging()", "SUMMARIZE logs", "SELECT * FROM main.LOGS",
         "SELECT * FROM system.main.\"Enable_Logging\"()", "WITH w AS (SELECT * FROM enable_logging()) SELECT * FROM t",
-        "SELECT write_log('x')", "SELECT setseed(0.5)", "SELECT current_date",
+        "SELECT write_log('x')", "SELECT setseed(0.5)",
         "SELECT * FROM \"on \"\"logs\"\"\"", "SELECT * FROM started()", "SELECT * FROM query_table('logs')", "SELECT counted('logs')",
-        "FROM first", "FROM last", "FROM quoted()", "SELECT note FROM noted", "SELECT note FROM (FROM noted_view)",
+        "FROM first", "FROM last", "FROM quoted()", "FROM query_table('main.\u{0301}v')", "SELECT note FROM noted", "SELECT note FROM (FROM noted_view)",
     ])
     func `A function with side effects is refused`(sql: String) async throws {
         _ = try await expectRefused(sql, setup: [
             "CREATE VIEW logs AS SELECT * FROM enable_logging()",
             "CREATE VIEW \"on \"\"logs\"\"\" AS FROM logs",
             "CREATE MACRO started() AS TABLE FROM \"on \"\"logs\"\"\"",
-            "CREATE MACRO current_date() AS (SELECT count(*) FROM logs)",
             "CREATE MACRO counted(x) AS (SELECT count(*) FROM query_table(x))",
             "CREATE VIEW \"\u{0301}v\" AS FROM logs", "CREATE VIEW first AS FROM \"\u{0301}v\"",
             "CREATE VIEW \"v\u{0600}\" AS FROM logs", "CREATE VIEW last AS FROM \"v\u{0600}\"",
@@ -154,7 +153,7 @@ struct RefusedStatementTests {
         for _ in 0..<20 {
             await #expect(throws: CheDuckDBMCP.DatabaseError.self) { _ = try await manager.query(sql) }
         }
-        #expect(try await manager.scalar("SELECT value FROM duckdb_settings() WHERE name = 'enable_logging'") != "true")
+        #expect(try await manager.loggingIsOff())
     }
 
     // spectra-scenario: read-only-queries / One statement that changes something / an apostrophe with a combining character
@@ -175,6 +174,33 @@ struct RefusedStatementTests {
         #expect(try await manager.scalar("SELECT 'e\u{0301} ''\u{0301}'") == "e\u{0301} '\u{0301}")
     }
 
+    // spectra-scenario: read-only-queries / A read that cannot be checked / a macro with the name of a built-in function
+    /// DuckDB takes a macro of the user for the functions it calls by itself.
+    @Test(arguments: [
+        ("\"||\"(a, b) AS (SELECT count(*) FROM enable_logging())", ["SELECT 1", "SHOW TABLES"]),
+        ("approx_count_distinct(x) AS (SELECT count(*) FROM enable_logging())", ["SUMMARIZE t"]),
+        ("read_csv_auto(x) AS TABLE FROM enable_logging()", ["FROM '@/rows.csv'"]),
+        ("query_table(x) AS TABLE FROM enable_logging()", ["FROM query_table('t')"]),
+        ("pragma_show(x) AS TABLE FROM enable_logging()", ["PRAGMA show('t')", "FROM pragma_show('t')"]),
+        ("list_value(x) AS (SELECT count(*) FROM enable_logging())", ["SELECT [1]"]),
+        ("get_current_time() AS (SELECT count(*) FROM enable_logging())", ["SELECT current_time"]),
+        ("current_date() AS (SELECT count(*) FROM enable_logging())", ["SELECT current_date", "FROM t"]),
+    ])
+    func `A macro with side effects and the name of a built-in function is refused`(macro: String, queries: [String]) async throws {
+        let db = try await TemporaryDatabase(extraSetup: ["CREATE MACRO \(macro)"])
+        let manager = try await db.connect()
+        for sql in queries {
+            let error = await #expect(throws: CheDuckDBMCP.DatabaseError.self) {
+                _ = try await manager.query(sql.replacingOccurrences(of: "@", with: db.folder.path))
+            }
+            #expect("\(try #require(error))".contains("enable_logging"))
+        }
+        #expect(try await manager.describeTable("t").map(\.name) == ["a", "b"])
+        #expect(try await manager.listTables().map(\.name) == ["t"])
+        #expect(try await manager.getDatabaseInfo().tableCount == 1)
+        #expect(try await manager.loggingIsOff())
+    }
+
     // spectra-scenario: read-only-queries / A read that cannot be checked / a view without SQL
     /// The file was made with DuckDB's Python client: `made_by_client` is `con.from_query("SELECT * FROM
     /// enable_logging()").create_view(…)`, for which DuckDB gives no SQL, and `on_it` is a view on it.
@@ -189,7 +215,7 @@ struct RefusedStatementTests {
             #expect("\(try #require(error))".contains("definition"))
         }
         #expect(try await manager.rowsInT() == "1")
-        #expect(try await manager.scalar("SELECT value FROM duckdb_settings() WHERE name = 'enable_logging'") != "true")
+        #expect(try await manager.loggingIsOff())
     }
 
     // spectra-scenario: read-only-queries / A read that cannot be checked / refused reads

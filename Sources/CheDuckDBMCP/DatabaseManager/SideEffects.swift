@@ -32,8 +32,22 @@ struct SideEffects {
         guard let names = try parsedNames(in: [query])[0] else {
             throw DatabaseError.queryNotAllowed("DuckDB's parser could not take the query apart. Use db_execute.")
         }
-        if let cause = try refusedNames().cause(in: names) {
+        let refused = try refusedNames()
+        if let cause = refused.cause(in: names) {
             throw DatabaseError.queryNotAllowed(cause.message)
+        }
+        // DuckDB itself calls built-in functions: for operators, SUMMARIZE, file names, current_date and more. It then takes
+        // a macro of the user with that name.
+        let macros = refused.functions.filter { $0.value.through != nil && !$0.value.isBuiltIn }
+        guard !macros.isEmpty else { return }
+        let builtIn = Set(try connection.textRows(
+            "SELECT DISTINCT function_name FROM system.main.duckdb_functions() WHERE database_name = 'system'")
+            .compactMap { $0[0].map(Self.folded) })
+        if let (name, cause) = macros.first(where: { builtIn.contains($0.key) }) {
+            throw DatabaseError.queryNotAllowed("""
+                The database has a macro with the name of the built-in function \(name), which DuckDB can call in any query. \
+                \(cause.message)
+                """)
         }
     }
 
@@ -44,6 +58,8 @@ struct SideEffects {
         let function: String?
         /// The view, macro or table that leads to it; nil when the query itself names it.
         var through: String?
+        /// Whether a macro of DuckDB leads to it, not one of the user.
+        var isBuiltIn = false
 
         var message: String {
             let lead = through.map { "\($0) can lead to \(function ?? "side effects"). " } ?? ""
@@ -51,7 +67,7 @@ struct SideEffects {
             case let function? where functionsOfStatements.contains(function):
                 return lead + "\(function)() gets its statement as a text, so it cannot be checked. Write the statement itself, or use db_execute."
             case let function? where functionsOfTableNames.contains(function):
-                return lead + "\(function)() gets the name of its table while it runs, and this database has a table or view that is refused. Write the name as a text without quotation marks, or name the table in FROM."
+                return lead + "\(function)() gets the name of its table while it runs, and this database has a table or view that is refused. Write the name as a plain text, or name the table in FROM."
             case let function?:
                 return lead + "\(function) changes data, the session, the engine or its files. Use db_execute."
             case nil:
@@ -71,7 +87,7 @@ struct SideEffects {
         }
 
         mutating func add(_ definition: Definition, _ cause: Cause) {
-            let cause = Cause(function: cause.function, through: definition.name)
+            let cause = Cause(function: cause.function, through: definition.name, isBuiltIn: definition.isBuiltIn)
             if definition.isMacro { functions[definition.name] = cause } else { tables[definition.name] = cause }
         }
     }
@@ -84,7 +100,7 @@ struct SideEffects {
         /// Moves the definitions that lead to a refused name to `refused`, and returns whether there were any.
         func move() throws -> Bool {
             // Only the parser decides. A definition that does not contain a name anywhere is not worth parsing.
-            let functions = refused.functions.keys.flatMap(Self.spellings), tables = refused.tables.keys.flatMap(Self.spellings)
+            let functions = refused.functions.keys.map(Self.spelling), tables = refused.tables.keys.map(Self.spelling)
             let candidates = open.filter { definition in
                 guard let text = definition.query.map({ Data(Self.folded($0).utf8) }) else { return true }
                 return (functions + (definition.isBuiltIn ? [] : tables)).contains { text.range(of: $0) != nil }
@@ -111,10 +127,9 @@ struct SideEffects {
         return refused
     }
 
-    /// How a definition can contain a name.
-    private static func spellings(of name: String) -> [Data] {
-        ([name.replacingOccurrences(of: "\"", with: "\"\"", options: .literal)]
-            + functionsWithoutParentheses.filter { $0.value == name }.map(\.key)).map { Data($0.utf8) }
+    /// How a definition contains a name.
+    private static func spelling(of name: String) -> Data {
+        Data(name.replacingOccurrences(of: "\"", with: "\"\"", options: .literal).utf8)
     }
 
     // MARK: - Definitions in the catalog
@@ -194,32 +209,30 @@ struct SideEffects {
 
     // MARK: - Names in a parsed query
 
+    /// Takes queries apart. A database of its own, because a macro in the user's database can stand in for every function
+    /// and operator this uses.
+    static let parser = Result {
+        let configuration = Database.Configuration()
+        try configuration.setValue("1", forKey: "threads")
+        return try Database(store: .inMemory, configuration: configuration).connect()
+    }
+
     private struct Names {
         var functions: Set<String> = []
         var tables: Set<String> = []
     }
 
-    /// Words that are columns to the parser, and that DuckDB replaces by a function when there is no such column. A macro
-    /// of the user can have the name of that function.
-    private static let functionsWithoutParentheses = [
-        "current_catalog": "current_catalog", "current_date": "current_date", "current_schema": "current_schema",
-        "current_role": "current_role", "current_time": "get_current_time", "current_timestamp": "get_current_timestamp",
-        "current_user": "current_user", "localtime": "current_localtime", "localtimestamp": "current_localtimestamp",
-        "session_user": "session_user", "user": "user",
-    ]
-
     /// The names in each query, or nil for a text that DuckDB's parser cannot take apart.
     private func parsedNames(in queries: [String]) throws -> [Names?] {
-        // The functions are qualified because the opened file can have macros of these names. The last column is the first
-        // argument of a function when it is written out as a text or a number.
-        let texts = try connection.textRows("""
+        // The last column is the first argument of a function when it is written out as a text or a number.
+        let texts = try Self.parser.get().textRows("""
             SELECT query.key, part.key::VARCHAR, part.atom::VARCHAR,
-                system.main.json_extract_string(query.parsed, part.path || '.children[0].value.value')
-            FROM (SELECT key::VARCHAR AS key, system.main.json_serialize_sql(system.main.json_extract_string(value, '$')) AS parsed
-                    FROM system.main.json_each($1::VARCHAR)) AS query,
-                system.main.json_tree(query.parsed) AS part
+                json_extract_string(query.parsed, part.path || '.children[0].value.value')
+            FROM (SELECT key::VARCHAR AS key, json_serialize_sql(json_extract_string(value, '$')) AS parsed
+                    FROM json_each($1::VARCHAR)) AS query,
+                json_tree(query.parsed) AS part
             WHERE part.type = 'VARCHAR' AND (part.key IN ('error_type', 'function_name', 'table_name', 'alias')
-                OR system.main.ends_with(part.path, '.column_names'))
+                OR ends_with(part.path, '.column_names'))
             """, text: String(decoding: JSONEncoder().encode(queries), as: UTF8.self))
         var names: [Names?] = queries.map { $0.isEmpty ? nil : Names() }
         for row in texts {
@@ -228,14 +241,14 @@ struct SideEffects {
             switch row[1] {
             case "error_type": names[index] = nil
             case "function_name":
-                if Self.functionsOfTableNames.contains(text), let table = row[3], !table.utf8.contains(UInt8(ascii: "\"")) {
+                if Self.functionsOfTableNames.contains(text), let table = row[3],
+                    table.utf8.allSatisfy({ $0 < 128 && $0 != UInt8(ascii: "\"") }) {
                     names[index]?.tables.insert(Self.folded(table.split(separator: ".").last.map(String.init) ?? table))
                 } else {
                     names[index]?.functions.insert(text)
                 }
             case "table_name": names[index]?.tables.insert(text)
             default:
-                if let function = Self.functionsWithoutParentheses[text] { names[index]?.functions.insert(function) }
                 // The parser has the name of a parameter as a column (`name = value`) or as an alias (`name := value`).
                 if Self.parametersForRejectedLines.contains(text) { names[index]?.functions.insert(text) }
             }
@@ -244,13 +257,14 @@ struct SideEffects {
     }
 
     /// DuckDB compares names with A-Z as a-z and leaves other letters as they are.
-    private static func folded(_ text: String) -> String {
+    static func folded(_ text: String) -> String {
         String(decoding: text.utf8.map { (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains($0) ? $0 + 32 : $0 }, as: UTF8.self)
     }
 }
 
 extension Connection {
-    /// The rows of a query of this server; every column has to be text. `text` is bound to `$1`.
+    /// The rows of a query of this server; every column has to be text. `text` is bound to `$1`. On the user's connection it
+    /// must not use operators other than comparisons, and functions only as `system.main.…`: a macro could stand in for them.
     func textRows(_ sql: String, text: String? = nil) throws -> [[String?]] {
         let statement = try PreparedStatement(connection: self, query: sql)
         if let text { try statement.bind(text, at: 1) }
