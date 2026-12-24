@@ -12,7 +12,7 @@ A DuckDB file in a temporary folder. Its table `t` has the columns `a INTEGER` a
 
 ### Requirement: Query tools run one statement that only reads
 
-`db_query` and `db_describe` SHALL run exactly one statement, and only when it reads. The decision SHALL come from what DuckDB's parser finds: the number and type of the statements, the functions, views, macros and tables they name, and the same names in the definitions of those. The statement SHALL run in DuckDB's read-only transaction and SHALL be rolled back, unless the user has a transaction open. A text SHALL NOT be prepared before the parser has found that it is one query. The decision SHALL be the same each time the same text is sent to the same database. It SHALL NOT come from a search in the text of the statement. Only the words before the query in an `EXPLAIN`, and the name and argument of a `PRAGMA`, are taken from the text, because the parser does not take these statements apart; the query they stand for SHALL be checked like any other. The decision SHALL be the same whether or not the connection was opened with `read_only: true`. No call SHALL change data, sequences, settings, the state of the session, attached databases or files, and none SHALL leave a table behind.
+`db_query` and `db_describe` SHALL run exactly one statement, and only when it reads. The decision SHALL come from what DuckDB's parser finds: the number and type of the statements, the functions, views, macros and tables they name, and the same names in the definitions of those. A name SHALL be read as DuckDB reads it: with its schema and database, and not as a table where it is the name of a common table expression. The statement SHALL run in DuckDB's read-only transaction and SHALL be rolled back, unless the user has a transaction open. A text SHALL NOT be prepared before the parser has found that it is one query. The decision SHALL be the same each time the same text is sent to the same database. It SHALL NOT come from a search in the text of the statement. Only the words before the query in an `EXPLAIN`, and the name and argument of a `PRAGMA`, are taken from the text, because the parser does not take these statements apart; the query they stand for SHALL be checked like any other. The decision SHALL be the same whether or not the connection was opened with `read_only: true`. No call SHALL change data, sequences, settings, the state of the session, attached databases or files, and none SHALL leave a table behind.
 
 #### Scenario: More than one statement
 
@@ -78,6 +78,13 @@ A DuckDB file in a temporary folder. Its table `t` has the columns `a INTEGER` a
 - **WHEN** `db_query` gets `FROM range(nextval('s'))`, `EXPLAIN FROM range(nextval('s'))`, `DESCRIBE drawn`, `FROM pragma_show('drawn')`, `PRAGMA table_info('drawn')` or `SELECT json_serialize_plan('FROM drawn')`
 - **THEN** each call fails, and the sequence has not moved
 
+##### Example: names in other schemas
+
+- **GIVEN** the database of the examples with a schema `arch` that has a view `t` and a macro `next`, both on `nextval`, and a view `next` on `arch.t`
+- **WHEN** `db_query` gets `FROM arch.t`, `FROM query_table('arch.t')`, `SELECT arch.next()`, or a query with a common table expression `next` that uses the view `next` in the expression itself or outside the query the expression belongs to
+- **AND** `db_query` gets `SELECT a.drawn() FROM t`, where `drawn` is a macro that calls `enable_logging`
+- **THEN** each call fails, the sequence has not moved and logging is still off
+
 ##### Example: tables for rejected lines
 
 - **GIVEN** the database of the examples, a CSV file with a line that cannot be read, and a view that reads the file with `store_rejects = true, rejects_table = 't'`
@@ -110,6 +117,12 @@ A DuckDB file in a temporary folder. Its table `t` has the columns `a INTEGER` a
 
 - **GIVEN** the database of the examples with a macro `b` that calls `enable_logging`, and a view that returns the text `call checkpoint() weekly, or run query(1)`
 - **WHEN** `db_query` reads the column `b`, the view with the text, or a column with the alias `query`
+- **THEN** the rows are returned
+
+##### Example: names that something refused has too
+
+- **GIVEN** the database of the examples with a view `arch.t`, a view `ids` and a macro `arch.total` that call `nextval`, a table `arch.ids`, a macro `total` without side effects, and a table with a column `store_rejects`
+- **WHEN** `db_query` reads `t`, `main.t`, `arch.ids`, `total(1)`, a common table expression `ids`, or the column `store_rejects`, also in a transaction the user opened
 - **THEN** the rows are returned
 
 ##### Example: a view that is refused in a query
@@ -205,7 +218,9 @@ The tools decide by names, before DuckDB plans the statement. So `db_query` SHAL
 - A statement given as a text: `query()`, `json_serialize_plan()` and `json_execute_serialized_sql()`.
 - `query_table()`, `pragma_show()`, `pragma_table_info()` and the built-in macros that use them, such as `histogram()`, when the database has a table or view that is refused and the name is not written out as a text without quotation marks.
 - A statement that names something refused without using the part with the side effect, such as another column of the same table, and `DESCRIBE`, `SHOW`, `SUMMARIZE` or `EXPLAIN` of something refused.
-- Every statement in a database that has a macro with the name of a built-in function or operator when that macro leads to a side effect. DuckDB calls built-in functions by itself, for `||`, `SUMMARIZE`, a file name in `FROM` or `current_date`, and takes the macro instead.
+- Every statement in a database in which something refused, be it a macro, a view or a table, has the name of a function or view of DuckDB. DuckDB uses those by itself, for `||`, `SUMMARIZE`, `SHOW TABLES`, a file name in `FROM` or `current_date`, and takes what the user has instead.
+- A macro with the name of a function that has a side effect, whatever the macro does.
+- A name without a schema, when something refused has that name in any schema DuckDB looks in; in the definition of a view, a macro or a generated column, in any schema at all. The same for the name of a function with something in front of it: DuckDB can read `x.f()` as `f(x)`.
 - A view whose definition DuckDB does not give, because a client created it without SQL.
 - A `PIVOT` without an `IN` list, which DuckDB turns into several statements.
 - A `PRAGMA` that is not one of `collations`, `database_list`, `database_size`, `metadata_info`, `platform`, `show`, `show_databases`, `show_tables`, `show_tables_expanded`, `table_info`, `user_agent` and `version`.
@@ -231,8 +246,8 @@ The tools decide by names, before DuckDB plans the statement. So `db_query` SHAL
 - **WHEN** `db_query` reads either view
 - **THEN** the call fails with a message about the definition, and a table of the same file can still be read
 
-##### Example: a macro with the name of a built-in function
+##### Example: something with a name of DuckDB
 
-- **GIVEN** the database of the examples with a macro `||`, `approx_count_distinct`, `read_csv_auto`, `query_table`, `pragma_show`, `list_value`, `get_current_time` or `current_date` that calls `enable_logging`
-- **WHEN** `db_query` gets a statement for which DuckDB calls the built-in function of that name
-- **THEN** the call fails with a message about `enable_logging`, and logging is still off; `db_describe` with the name of a table, `db_list_tables` and `db_info` still work
+- **GIVEN** the database of the examples with a macro `||`, `approx_count_distinct`, `read_csv_auto`, `query_table`, `pragma_show`, `list_value`, `get_current_time`, `current_date` or `current_schema`, a view `duckdb_tables`, `duckdb_views` or `duckdb_databases`, or a table `duckdb_columns` with a generated column, that leads to `enable_logging` or `write_log`
+- **WHEN** `db_query` gets a statement for which DuckDB uses its own function or view of that name, such as `SHOW TABLES`
+- **THEN** the call fails, and logging is still off; `db_describe` with the name of a table, `db_list_tables` and `db_info` still work
