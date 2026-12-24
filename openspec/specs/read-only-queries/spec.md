@@ -12,7 +12,9 @@ A DuckDB file in a temporary folder. Its table `t` has the columns `a INTEGER` a
 
 ### Requirement: Query tools run one statement that only reads
 
-`db_query` and `db_describe` SHALL run exactly one statement, and only when it reads. The decision SHALL come from what DuckDB's parser finds: the number and type of the statements, the functions, views, macros and tables they name, and the same names in the definitions of those. A name SHALL be read as DuckDB reads it: with its schema and database, and not as a table where it is the name of a common table expression. The statement SHALL run in DuckDB's read-only transaction and SHALL be rolled back, unless the user has a transaction open. A text SHALL NOT be prepared before the parser has found that it is one query. The decision SHALL be the same each time the same text is sent to the same database. It SHALL NOT come from a search in the text of the statement. Only the words before the query in an `EXPLAIN`, and the name and argument of a `PRAGMA`, are taken from the text, because the parser does not take these statements apart; the query they stand for SHALL be checked like any other. The decision SHALL be the same whether or not the connection was opened with `read_only: true`. No call SHALL change data, sequences, settings, the state of the session, attached databases or files, and none SHALL leave a table behind.
+`db_query` and `db_describe` SHALL run exactly one statement, and only when it reads. That the text is one query SHALL come from DuckDB's parser, and a text SHALL NOT be prepared before the parser has found that. The statement SHALL run in DuckDB's read-only transaction and SHALL be rolled back, unless the user has a transaction open. What a name means SHALL be decided by DuckDB: while the statement runs, a temporary macro stands in for every function with side effects, and a call of it fails before any of its arguments run, wherever the name comes from. For the functions that a definition or the statement names with their schema, as in `system.main.nextval('s')`, which the macros cannot stop, the parsed text of the statement and of the definitions SHALL be used.
+
+The decision SHALL be the same each time the same text is sent to the same database. It SHALL NOT come from a search in the text of the statement. Only the words before the query in an `EXPLAIN`, and the name and argument of a `PRAGMA`, are taken from the text, because the parser does not take these statements apart; the query they stand for SHALL be checked like any other. The decision SHALL be the same whether or not the connection was opened with `read_only: true`. No call SHALL change data, sequences, settings, the state of the session, attached databases or files, and none SHALL leave a table or a macro behind. The temporary macros are listed by `duckdb_functions()` while the statement runs.
 
 #### Scenario: More than one statement
 
@@ -91,6 +93,30 @@ A DuckDB file in a temporary folder. Its table `t` has the columns `a INTEGER` a
 - **WHEN** `db_query` reads the file with these parameters, directly and through the view
 - **THEN** its rows are returned and `t` still has 3 rows; in a transaction the user opened, the calls fail instead
 
+##### Example: names that DuckDB looks up while the query runs
+
+- **GIVEN** the database of the examples with a view `v` on `enable_logging()`, a view `紀錄` on it, a view `p.v` that calls `nextval`, and a macro that gives its argument to `query_table()`
+- **WHEN** `db_query` gets `FROM query_table('v')`, or the same with `v.`, `test..v`, ` v `, `紀錄`, `p.v` or `['t', 'v']`, or gives such a text to `pragma_show()`, `pragma_table_info()`, `histogram()` or the macro
+- **THEN** each call fails, the sequence has not moved and logging is still off
+
+##### Example: another search path
+
+- **GIVEN** the same database after `USE p`, `SET schema = 'arch'`, `SET search_path = 'p,arch'`, `USE system.main`, `USE memory` or `USE temp` through `db_execute`
+- **WHEN** `db_query` gets `FROM test.p.v`, `FROM test.main.v`, `FROM query_table('test.p.v')`, `SELECT nextval('test.main.s')` or `FROM enable_logging()`
+- **THEN** each call fails, the sequence has not moved and logging is still off
+
+##### Example: the default table of a database
+
+- **GIVEN** the same database, attached as `other` with `(DEFAULT_TABLE 'v')`
+- **WHEN** `db_query` gets `FROM other` or `FROM query_table('other')`
+- **THEN** the call fails and logging is still off, and `FROM other.t` returns 3 rows
+
+##### Example: a function named with its schema
+
+- **GIVEN** the database of the examples with a view on `system.main.nextval('s')`, views on that view, macros that name `nextval` and `enable_logging` with their schema, and a view on `query('FROM system.main.enable_logging()')`
+- **WHEN** `db_query` gets `SELECT system.main.nextval('s')`, `FROM system.main.enable_logging()`, or a query of one of the views or macros, also through `query_table()`, and also in a transaction the user opened
+- **THEN** each call is refused, the sequence has not moved and logging is still off
+
 ---
 ### Requirement: Reads keep working
 
@@ -122,7 +148,7 @@ A DuckDB file in a temporary folder. Its table `t` has the columns `a INTEGER` a
 ##### Example: names that something refused has too
 
 - **GIVEN** the database of the examples with a view `arch.t`, a view `ids` and a macro `arch.total` that call `nextval`, a table `arch.ids`, a macro `total` without side effects, and a table with a column `store_rejects`
-- **WHEN** `db_query` reads `t`, `main.t`, `arch.ids`, `total(1)`, a common table expression `ids`, or the column `store_rejects`, also in a transaction the user opened
+- **WHEN** `db_query` reads `t`, `main.t`, `test.t`, `arch.ids`, `total(1)`, a common table expression `ids`, or the column `store_rejects`, also in a transaction the user opened
 - **THEN** the rows are returned
 
 ##### Example: a view that is refused in a query
@@ -137,6 +163,12 @@ A DuckDB file in a temporary folder. Its table `t` has the columns `a INTEGER` a
 - **WHEN** `db_describe` gets the table `t`, the table `main.t`, the file `'rows.csv'`, or a query with a trailing semicolon or comment
 - **THEN** it returns the columns `a` and `b` with their types
 
+##### Example: errors in the words of DuckDB
+
+- **GIVEN** the database of the examples
+- **WHEN** `db_query` gets a query of a file that does not exist, `SELECT CAST(b AS INTEGER) FROM t`, a query with an unknown column in its second line, or `PRAGMA version('x')`
+- **THEN** the call fails with DuckDB's own message, whose line number is the one in the text of the user, or with the message that the PRAGMA takes no argument
+
 #### Scenario: A transaction the user opened
 
 - **WHEN** a transaction opened through `db_execute` has not ended
@@ -147,6 +179,12 @@ A DuckDB file in a temporary folder. Its table `t` has the columns `a INTEGER` a
 - **GIVEN** the database of the examples, after `BEGIN` and an `INSERT` of a fourth row through `db_execute`
 - **WHEN** `db_query` counts the rows of `t`, then gets a query whose common table expression inserts into `t`, and then `ROLLBACK` runs through `db_execute`
 - **THEN** the count is 4, the second call fails, and `t` has 3 rows after the `ROLLBACK`
+
+##### Example: nothing is left behind
+
+- **GIVEN** the database of the examples, after `BEGIN` and `CREATE TEMP MACRO enable_logging() AS 7` through `db_execute`
+- **WHEN** `db_query` gets `FROM t`, a view on `enable_logging()`, and `SELECT nextval('s')`
+- **THEN** the first returns 3 rows and the others fail, and the macro of the user is still the only temporary macro
 
 ---
 ### Requirement: The row limit does not depend on the text
@@ -213,15 +251,16 @@ A DuckDB file in a temporary folder. Its table `t` has the columns `a INTEGER` a
 ---
 ### Requirement: Reads that cannot be checked are refused
 
-The tools decide by names, before DuckDB plans the statement. So `db_query` SHALL refuse the following statements although they may only read, and SHALL refuse no others that read. The message SHALL say what is refused.
+Some statements can lead past the check, so `db_query` SHALL refuse the following statements although they may only read, and SHALL refuse no others that read. The message SHALL say what is refused.
 
 - A statement given as a text: `query()`, `json_serialize_plan()` and `json_execute_serialized_sql()`.
-- `query_table()`, `pragma_show()`, `pragma_table_info()` and the built-in macros that use them, such as `histogram()`, when the database has a table or view that is refused and the name is not written out as a text without quotation marks.
-- A statement that names something refused without using the part with the side effect, such as another column of the same table, and `DESCRIBE`, `SHOW`, `SUMMARIZE` or `EXPLAIN` of something refused.
-- Every statement in a database in which something refused, be it a macro, a view or a table, has the name of a function or view of DuckDB. DuckDB uses those by itself, for `||`, `SUMMARIZE`, `SHOW TABLES`, a file name in `FROM` or `current_date`, and takes what the user has instead.
-- A macro with the name of a function that has a side effect, whatever the macro does.
-- A name without a schema, when something refused has that name in any schema DuckDB looks in; in the definition of a view, a macro or a generated column, in any schema at all. The same for the name of a function with something in front of it: DuckDB can read `x.f()` as `f(x)`.
+- `DESCRIBE`, `SHOW`, `SUMMARIZE` or `EXPLAIN` of something refused, and a statement in which something refused is planned but would not run.
+- A macro with the name of a function that has a side effect, whatever the macro does. In a transaction the user opened, a temporary macro of the user with such a name is used instead.
 - A view whose definition DuckDB does not give, because a client created it without SQL.
+- When such a view exists, or a definition that names a function with side effects with its schema, such as `system.main.nextval('s')`:
+  - everything that has the name of that view, macro or table in any schema, or of the database a view or table of this kind is in, and everything whose definition uses such a name;
+  - every statement, when that name is also the name of a function or view of DuckDB, because DuckDB can use it in any statement;
+  - `query_table()`, `pragma_show()`, `pragma_table_info()`, the PRAGMAs `show` and `table_info`, and the built-in macros that use them, such as `histogram()`.
 - A `PIVOT` without an `IN` list, which DuckDB turns into several statements.
 - A `PRAGMA` that is not one of `collations`, `database_list`, `database_size`, `metadata_info`, `platform`, `show`, `show_databases`, `show_tables`, `show_tables_expanded`, `table_info`, `user_agent` and `version`.
 - The parameters of `read_csv` for rejected lines, in a transaction the user opened.
@@ -251,3 +290,15 @@ The tools decide by names, before DuckDB plans the statement. So `db_query` SHAL
 - **GIVEN** the database of the examples with a macro `||`, `approx_count_distinct`, `read_csv_auto`, `query_table`, `pragma_show`, `list_value`, `get_current_time`, `current_date` or `current_schema`, a view `duckdb_tables`, `duckdb_views` or `duckdb_databases`, or a table `duckdb_columns` with a generated column, that leads to `enable_logging` or `write_log`
 - **WHEN** `db_query` gets a statement for which DuckDB uses its own function or view of that name, such as `SHOW TABLES`
 - **THEN** the call fails, and logging is still off; `db_describe` with the name of a table, `db_list_tables` and `db_info` still work
+
+##### Example: next to a function named with its schema
+
+- **GIVEN** the database of the examples with a view on `system.main.nextval('s')`
+- **WHEN** `db_query` gets `FROM t`, `SHOW TABLES`, `SUMMARIZE t` and `FROM 'rows.csv'`, and then `FROM query_table('t')`, `PRAGMA table_info('t')` and `FROM histogram('t', a)`
+- **THEN** the first four return rows, and the others fail with the message that something in the database cannot be checked
+
+##### Example: a function named with its schema under a name of DuckDB
+
+- **GIVEN** the database of the examples with a view `duckdb_tables` on `system.main.enable_logging()`
+- **WHEN** `db_query` gets `SHOW TABLES` or `SELECT 1`
+- **THEN** the call fails with a message that names `duckdb_tables`, and logging is still off
