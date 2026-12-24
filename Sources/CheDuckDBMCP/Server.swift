@@ -275,13 +275,13 @@ public class CheDuckDBMCPServer {
             // 13. db_describe
             Tool(
                 name: "db_describe",
-                description: "Describe the columns of a table, a file or the result of a query. Changes nothing; the query must be one statement that only reads, as in db_query.",
+                description: "Describe the columns of a table, a file or the result of a query. Changes nothing; a query must be one SELECT, WITH, FROM, VALUES or similar statement that db_query accepts (not EXPLAIN or PRAGMA).",
                 inputSchema: .object([
                     "type": .string("object"),
                     "properties": .object([
                         "table": .object([
                             "type": .string("string"),
-                            "description": .string("Table name to describe, or a file name in single quotes")
+                            "description": .string("Name of a table or view to describe, or a file name in single quotes")
                         ]),
                         "query": .object([
                             "type": .string("string"),

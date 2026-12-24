@@ -55,7 +55,8 @@ struct ConnectTests {
         #expect(!db.exists("missing.duckdb"))
     }
 
-    @Test(arguments: ["text.duckdb", "no/such/folder.duckdb"])
+    // spectra-scenario: read-only-queries / Opening with read_only / other errors on opening
+    @Test(arguments: ["text.duckdb", "no/such/folder.duckdb", "no/such/storage version/x.duckdb"])
     func `An I/O error is not reported as a storage version mismatch`(name: String) async throws {
         let db = try await TemporaryDatabase()
         try "not a database".write(toFile: db.file("text.duckdb"), atomically: true, encoding: .utf8)
@@ -84,7 +85,11 @@ struct ConnectTests {
         try file.write(contentsOf: Data(header))
         try file.close()
         let error = await #expect(throws: DatabaseError.self) { _ = try await db.connect(readOnly: readOnly) }
-        #expect("\(try #require(error))".hasPrefix("storageVersionMismatch"))
+        guard case .storageVersionMismatch(_, let suggestion) = try #require(error) else {
+            Issue.record("expected storageVersionMismatch, got \(String(describing: error))")
+            return
+        }
+        #expect(suggestion.contains("Upgrade che-duckdb-mcp"))
     }
 
     /// DuckDB's checksum of a block whose size is a multiple of 8.

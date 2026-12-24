@@ -74,7 +74,7 @@ public struct ResultFormatter {
         }
 
         guard !result.rows.isEmpty else {
-            return formatMarkdownHeader(result.columns) + "\n_No rows_"
+            return formatMarkdownHeader(result.columns) + (result.hasMoreRows ? "\n_Showing no rows; there are some_" : "\n_No rows_")
         }
 
         var lines: [String] = []

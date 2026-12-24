@@ -92,7 +92,8 @@ public actor DatabaseManager {
             let errorMsg = Self.extractMessage(from: error)
             // DuckDB reports a version mismatch as an IO Error, like a missing or locked file. Only its two wordings
             // for the version are told apart here; any other IO Error keeps its own message.
-            if errorMsg.contains("file with version number") || errorMsg.contains("storage version") {
+            let words = errorMsg.replacingOccurrences(of: path ?? "", with: "", options: .literal)
+            if words.contains("file with version number") || words.contains("storage version") {
                 throw DatabaseError.storageVersionMismatch(
                     details: errorMsg,
                     suggestion: "The database file was created with a newer DuckDB version. Upgrade che-duckdb-mcp or use the DuckDB CLI to export/re-import the data."
@@ -257,7 +258,15 @@ public actor DatabaseManager {
     /// - Parameter table: Table name (optionally schema-qualified) or a quoted file name
     /// - Returns: Column information
     public func describeTable(_ table: String) async throws -> [ColumnInfo] {
-        try describe("DESCRIBE \(table)")
+        do {
+            return try describe("DESCRIBE \(table)")
+        } catch let refusal as DatabaseError {
+            // DuckDB plans a view to describe it. One that may not be planned can still be looked up.
+            guard case .queryNotAllowed = refusal else { throw refusal }
+            let columns = try read { try $0.columnsInCatalog(of: table) }
+            guard !columns.isEmpty else { throw refusal }
+            return columns.map { ColumnInfo(name: $0[0] ?? "", type: $0[1] ?? "", nullable: $0[2] == "YES") }
+        }
     }
 
     /// Describe a query's result structure
@@ -294,7 +303,7 @@ public actor DatabaseManager {
 
         do {
             // Get DuckDB version
-            let versionResult = try conn.query("SELECT version()")
+            let versionResult = try conn.query("SELECT system.main.version()")
             version = versionResult[DBInt(0)].cast(to: String.self)[DBInt(0)] ?? "unknown"
 
             // Get table count

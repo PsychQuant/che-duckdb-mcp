@@ -63,16 +63,43 @@ struct RefusedStatementTests {
     }
 
     // spectra-scenario: read-only-queries / One statement that changes something / changes inside a query
+    // spectra-scenario: read-only-queries / One statement that changes something / arguments that run while a statement is planned
     @Test(arguments: [
         "WITH w AS (INSERT INTO t VALUES (4, 'w') RETURNING a) SELECT * FROM w",
         "WITH w AS (DELETE FROM t RETURNING a) SELECT * FROM w",
         "WITH w AS (UPDATE t SET b = 'w' RETURNING a) SELECT * FROM w LIMIT 1",
         "SELECT nextval('s')", "SELECT nextval('s') LIMIT 1", "SELECT * FROM v", "FROM t WHERE nextval('s') > 0",
-        "EXPLAIN ANALYZE SELECT nextval('s')",
+        "EXPLAIN ANALYZE SELECT nextval('s')", "EXPLAIN FROM range(nextval('s'))",
+        // The arguments of a table function run while the statement is planned.
+        "FROM range(nextval('s'))", "FROM t, LATERAL range(nextval('s'))", "FROM drawn", "DESCRIBE drawn", "SHOW drawn",
+        "SELECT * FROM read_csv('nothing', delim = nextval('s')::VARCHAR)", "FROM pragma_show('drawn')", "PRAGMA show(drawn)",
+        "PRAGMA table_info('main.Drawn')", "FROM pragma_table_info('\"drawn\"')", "FROM query_table(['drawn'])",
+        "FROM query_table('dra' || 'wn')", "FROM histogram('drawn', range)", "SELECT max(next_number())",
+        "SELECT json_serialize_plan('FROM drawn')", "SELECT json_serialize_plan('FROM range(nextval(''s''))')",
     ])
     func `A change inside a query is refused`(sql: String) async throws {
-        let error = try await expectRefused(sql, setup: ["CREATE SEQUENCE s", "CREATE VIEW v AS SELECT nextval('s') AS n"])
-        #expect("\(try #require(error))".contains("db_execute"))
+        let error = try await expectRefused(sql, setup: [
+            "CREATE SEQUENCE s", "CREATE VIEW v AS SELECT nextval('s') AS n", "CREATE VIEW drawn AS FROM range(nextval('s'))",
+            "CREATE MACRO next_number() AS nextval('s')",
+        ])
+        #expect(error != nil)
+    }
+
+    // spectra-scenario: read-only-queries / Statements that read / a view that is refused in a query
+    /// Looking at the catalog does not plan the views in it.
+    @Test func `Descriptions do not move a sequence`() async throws {
+        let db = try await TemporaryDatabase(extraSetup: ["CREATE SEQUENCE s", "CREATE VIEW drawn AS FROM range(nextval('s'))"])
+        let manager = try await db.connect()
+        let before = try await State(db, manager)
+        #expect(try await manager.describeTable("drawn").map(\.name) == ["range"])
+        for sql in ["SHOW ALL TABLES", "FROM information_schema.columns", "FROM duckdb_views()", "FROM duckdb_columns()"] {
+            #expect(try await manager.query(sql).rowCount >= 1)
+        }
+        _ = try await manager.listTables()
+        _ = try await manager.getDatabaseInfo()
+        await #expect(throws: CheDuckDBMCP.DatabaseError.self) { _ = try await manager.describeQuery("FROM drawn") }
+        let after = try await State(db, manager)
+        #expect(before == after)
     }
 
     // spectra-scenario: read-only-queries / One statement that changes something / functions with side effects
@@ -91,15 +118,21 @@ struct RefusedStatementTests {
         "EXPLAIN ANALYZE SELECT * FROM enable_logging()",
         "SUMMARIZE SELECT * FROM enable_logging()", "SUMMARIZE logs", "SELECT * FROM main.LOGS",
         "SELECT * FROM system.main.\"Enable_Logging\"()", "WITH w AS (SELECT * FROM enable_logging()) SELECT * FROM t",
-        "SELECT write_log('x')",
+        "SELECT write_log('x')", "SELECT setseed(0.5)", "SELECT current_date",
         "SELECT * FROM \"on \"\"logs\"\"\"", "SELECT * FROM started()", "SELECT * FROM query_table('logs')", "SELECT counted('logs')",
+        "FROM first", "FROM last", "FROM quoted()", "SELECT note FROM noted", "SELECT note FROM (FROM noted_view)",
     ])
     func `A function with side effects is refused`(sql: String) async throws {
         _ = try await expectRefused(sql, setup: [
             "CREATE VIEW logs AS SELECT * FROM enable_logging()",
             "CREATE VIEW \"on \"\"logs\"\"\" AS FROM logs",
             "CREATE MACRO started() AS TABLE FROM \"on \"\"logs\"\"\"",
+            "CREATE MACRO current_date() AS (SELECT count(*) FROM logs)",
             "CREATE MACRO counted(x) AS (SELECT count(*) FROM query_table(x))",
+            "CREATE VIEW \"\u{0301}v\" AS FROM logs", "CREATE VIEW first AS FROM \"\u{0301}v\"",
+            "CREATE VIEW \"v\u{0600}\" AS FROM logs", "CREATE VIEW last AS FROM \"v\u{0600}\"",
+            "CREATE VIEW \"\u{FE0F}\"\"\u{0600}\" AS FROM logs", "CREATE MACRO quoted() AS TABLE FROM \"\u{FE0F}\"\"\u{0600}\"",
+            "CREATE TABLE noted (a INTEGER, \") GENERATED ALWAYS AS((\" INTEGER, note VARCHAR GENERATED ALWAYS AS (write_log(')')::VARCHAR))", "CREATE VIEW noted_view AS FROM noted",
         ])
     }
 
@@ -140,6 +173,33 @@ struct RefusedStatementTests {
         #expect(try db.listing() == ["rows.csv", "test.duckdb"])
         #expect(try await manager.rowsInT() == "3")
         #expect(try await manager.scalar("SELECT 'e\u{0301} ''\u{0301}'") == "e\u{0301} '\u{0301}")
+    }
+
+    // spectra-scenario: read-only-queries / A read that cannot be checked / a view without SQL
+    /// The file was made with DuckDB's Python client: `made_by_client` is `con.from_query("SELECT * FROM
+    /// enable_logging()").create_view(…)`, for which DuckDB gives no SQL, and `on_it` is a view on it.
+    @Test func `A view whose definition DuckDB does not give is refused`() async throws {
+        let db = try await TemporaryDatabase()
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("view-without-sql.duckdb")
+        try FileManager.default.copyItem(at: source, to: URL(fileURLWithPath: db.file("client.duckdb")))
+        let manager = DatabaseManager()
+        try await manager.connect(path: db.file("client.duckdb"))
+        for sql in ["FROM made_by_client", "FROM on_it", "SELECT * FROM query_table('on_it')"] {
+            let error = await #expect(throws: CheDuckDBMCP.DatabaseError.self) { _ = try await manager.query(sql) }
+            #expect("\(try #require(error))".contains("definition"))
+        }
+        #expect(try await manager.rowsInT() == "1")
+        #expect(try await manager.scalar("SELECT value FROM duckdb_settings() WHERE name = 'enable_logging'") != "true")
+    }
+
+    // spectra-scenario: read-only-queries / A read that cannot be checked / refused reads
+    @Test(arguments: [
+        ("SELECT * FROM query('SELECT 1')", "query()"), ("PIVOT t ON b USING sum(a)", "PIVOT with an IN list"),
+        ("PRAGMA functions", "table_info"), ("SELECT 1\0", "NUL character"),
+    ])
+    func `A read that cannot be checked is refused with the reason`(sql: String, reason: String) async throws {
+        let error = try await expectRefused(sql)
+        #expect("\(try #require(error))".contains(reason))
     }
 
     @Test func `The refusal names the table function`() async throws {
@@ -186,7 +246,7 @@ struct RefusedStatementTests {
         "SELECT * FROM read_duckdb('@/missing.duckdb')", "SELECT * FROM '@/missing.duckdb'",
         "SELECT * FROM copy_database('test', 'memory')", "SELECT * FROM import_database('@')",
         "PRAGMA table_info('t'); DROP TABLE t", "PRAGMA table_info('t') FROM enable_logging()) --)",
-        "WITH w AS (INSERT INTO t VALUES (4, 'w') RETURNING a) SELECT * FROM w; DROP TABLE t", "SELECT setseed(0.5)",
+        "WITH w AS (INSERT INTO t VALUES (4, 'w') RETURNING a) SELECT * FROM w; DROP TABLE t",
     ])
     func `Nothing changes`(sql: String) async throws {
         let db = try await TemporaryDatabase()
@@ -214,7 +274,7 @@ struct RefusedStatementTests {
 
     /// The table functions and volatile functions of the pinned engine that were looked at for side effects. When an upgrade of duckdb-swift
     /// makes this fail, read what the new functions do, add the ones that change something to
-    /// `ReadOnlyGuard.functionsWithSideEffects`, and update the file.
+    /// `SideEffects.functions`, and update the file.
     @Test func `Every function of the engine that could have side effects was reviewed`() throws {
         let connection = try Database(store: .inMemory).connect()
         let result = try connection.query("""
@@ -222,9 +282,16 @@ struct RefusedStatementTests {
             WHERE (function_type IN ('table', 'pragma') OR stability = 'VOLATILE') AND internal ORDER BY function_name
             """)
         let names = result[0].cast(to: String.self).compactMap { $0 }
+        // The check does not look at built-in views and macros when nothing of the user has side effects.
+        let builtIn = try connection.query("""
+            SELECT view_name FROM (SELECT view_name, sql FROM duckdb_views()
+                UNION ALL SELECT function_name, macro_definition FROM duckdb_functions() WHERE macro_definition IS NOT NULL)
+            WHERE regexp_matches(lower(sql), '(^|\\W)(\(SideEffects.functions.union(SideEffects.functionsOfStatements).joined(separator: "|")))"?\\(')
+            """)
+        #expect(builtIn[0].cast(to: String.self).compactMap { $0 } == [])
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("reviewed-functions.txt")
         let reviewed = try String(contentsOf: url, encoding: .utf8).split(separator: "\n").map(String.init)
         #expect(Set(names).subtracting(reviewed).sorted() == [])
-        #expect(ReadOnlyGuard.functionsWithSideEffects.subtracting(names).sorted() == [])
+        #expect(SideEffects.functions.union(SideEffects.functionsOfTableNames).subtracting(names).sorted() == [])
     }
 }

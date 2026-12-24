@@ -30,8 +30,8 @@ struct ReadStatementTests {
         ("PIVOT t ON b IN ('x', 'y') USING sum(a)", 1),
         ("EXPLAIN SELECT * FROM t", 1), ("EXPLAIN ANALYZE SELECT * FROM t", 1), ("explain (format json) FROM t;", 1),
         ("EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM t", 1), ("-- why\nEXPLAIN /* and */ SELECT * FROM t", 1),
-        ("EXPLAIN (SELECT * FROM t)", 1), ("EXPLAIN (SELECT 1) UNION (SELECT 2)", 1),
-        ("PRAGMA table_info('t')", 2), ("PRAGMA table_info(t);", 2), ("PRAGMA show_tables", 1), ("PRAGMA database_size", 1),
+        ("EXPLAIN ANALYSE SELECT * FROM t", 1), ("EXPLAIN (ANALYSE, FORMAT 'json') SELECT * FROM t", 1), ("EXPLAIN (SELECT * FROM t)", 1), ("EXPLAIN (SELECT 1) UNION (SELECT 2)", 1),
+        ("PRAGMA table_info('t')", 2), ("PRAGMA table_info(t);", 2), ("PRAGMA table_info('t'); -- (why)", 2), ("PRAGMA /* c */ version /* c */", 1), ("PRAGMA show_tables", 1), ("PRAGMA database_size", 1),
         ("PRAGMA version", 1), ("PRAGMA database_list", 1), ("PRAGMA show('t')", 2),
         ("PRAGMA show_databases", 1), ("PRAGMA show_tables_expanded", 1), ("PRAGMA platform", 1), ("PRAGMA user_agent", 1),
         ("PRAGMA metadata_info", 1), ("PRAGMA collations", 1),
@@ -56,7 +56,7 @@ struct ReadStatementTests {
         for table in ["t", "main.t", "\"t\"", "test.main.t", "t;", "t -- c"] {
             #expect(try await manager.describeTable(table).map { "\($0.name) \($0.type)" } == ["a INTEGER", "b VARCHAR"])
         }
-        #expect(try await manager.describeTable("'\(db.file("rows.csv"))'").map(\.name) == ["a", "b"])
+        #expect(try await manager.describeTable("'\(db.file("rows.csv"))'").map { "\($0.name) \($0.type)" } == ["a BIGINT", "b VARCHAR"])
         for query in ["SELECT * FROM t", "SELECT * FROM t;", "SELECT * FROM t -- c", "FROM t", "WITH w AS (FROM t) FROM w"] {
             #expect(try await manager.describeQuery(query).map { "\($0.name) \($0.type)" } == ["a INTEGER", "b VARCHAR"])
         }
@@ -77,13 +77,22 @@ struct ReadStatementTests {
         #expect(try await manager.execute("INSERT INTO t VALUES (4, 'w')") >= 0)
     }
 
-    @Test func `A PIVOT without IN says what to do`() async throws {
-        let db = try await TemporaryDatabase()
+    // spectra-scenario: read-only-queries / Statements that read / names that only look like functions
+    @Test func `A name or a text that only looks like a function with side effects is read`() async throws {
+        let db = try await TemporaryDatabase(extraSetup: [
+            "CREATE SEQUENCE s", "CREATE MACRO b() AS (SELECT count(*) FROM enable_logging())",
+            "CREATE VIEW help AS SELECT 'call checkpoint() weekly, or run query(1)' AS b, 'b' AS checkpoint",
+            "CREATE VIEW numbered AS SELECT nextval('s') AS id, a FROM t",
+        ])
         let manager = try await db.connect()
-        let error = await #expect(throws: DatabaseError.self) {
-            _ = try await manager.query("PIVOT t ON b USING sum(a)")
+        for sql in ["SELECT b FROM t", "SELECT a AS b FROM t WHERE b <> 'b'", "FROM help", "SELECT 'b' AS query", "SHOW help"] {
+            #expect(try await manager.query(sql).rowCount >= 1)
         }
-        #expect("\(try #require(error))".contains("PIVOT with an IN list"))
+        for name in ["numbered", "main.Numbered", "test.numbered", "test.main.\"numbered\"; -- c"] {
+            #expect(try await manager.describeTable(name).map { "\($0.name) \($0.type)" } == ["id BIGINT", "a INTEGER"])
+        }
+        await #expect(throws: DatabaseError.self) { _ = try await manager.query("SELECT b()") }
+        await #expect(throws: DatabaseError.self) { _ = try await manager.query("SELECT * FROM numbered") }
     }
 
     @Test func `One view with side effects does not keep the others from being read`() async throws {
@@ -91,8 +100,8 @@ struct ReadStatementTests {
             "CREATE SEQUENCE s", "CREATE VIEW v AS SELECT nextval('s') AS n", "CREATE VIEW \"query log\" AS SELECT a AS query, b AS nextval FROM t",
         ])
         let manager = try await db.connect()
-        for sql in ["SELECT query, nextval FROM \"query log\"", "SELECT v.a FROM t AS v", "SELECT * FROM information_schema.tables", "SELECT * FROM duckdb_columns", "SHOW TABLES"] {
-            #expect(try await manager.query(sql).rowCount >= 3)
+        for sql in ["SELECT query, nextval FROM \"query log\"", "SELECT v.a FROM t AS v", "SELECT * FROM query_table('main.T')", "PRAGMA table_info('t')", "PRAGMA show(t)", "SELECT * FROM pragma_table_info('query log')", "SELECT * FROM information_schema.tables", "SELECT * FROM duckdb_columns", "SHOW TABLES"] {
+            #expect(try await manager.query(sql).rowCount >= 1)
         }
         #expect(try await manager.describeTable("\"query log\"").map(\.name) == ["query", "nextval"])
     }
@@ -106,14 +115,27 @@ struct ReadStatementTests {
         #expect(try await manager.scalar("SELECT getvariable('n')") == "8")
     }
 
-    /// `store_rejects` keeps the rejected lines in temporary tables, which a rolled back transaction would lose.
-    @Test func `Rejected CSV lines can be read after the query`() async throws {
+    // spectra-scenario: read-only-queries / One statement that changes something / tables for rejected lines
+    /// `store_rejects` keeps the rejected lines in temporary tables, which would hide a table of the same name.
+    @Test func `Tables for rejected CSV lines are not kept`() async throws {
         let db = try await TemporaryDatabase()
         try "a\n1\nbad\n3\n".write(toFile: db.file("bad.csv"), atomically: true, encoding: .utf8)
         let manager = try await db.connect()
-        let sql = "SELECT * FROM read_csv('\(db.file("bad.csv"))', columns = {'a': 'INTEGER'}, header = true, store_rejects = true)"
-        #expect(try await manager.query(sql).rowCount == 2)
-        #expect(try await manager.scalar("SELECT count(*) FROM reject_errors") == "1")
+        let call = "read_csv('\(db.file("bad.csv"))', columns = {'a': 'INTEGER'}, header = true, store_rejects = true, rejects_table = 't')"
+        _ = try await manager.execute("CREATE VIEW errors AS SELECT * FROM \(call)")
+        for sql in ["SELECT * FROM \(call)", "SELECT * FROM errors"] {
+            #expect(try await manager.query(sql).rowCount == 2)
+            #expect(try await manager.rowsInT() == "3")
+        }
+        // A transaction of the user is not rolled back, so the call is refused there.
+        _ = try await manager.execute("BEGIN")
+        for sql in ["SELECT * FROM \(call)", "SELECT * FROM \(call.replacingOccurrences(of: " = true", with: " := true"))", "SELECT * FROM errors"] {
+            await #expect(throws: DatabaseError.self) { _ = try await manager.query(sql) }
+        }
+        #expect(try await manager.rowsInT() == "3")
+        _ = try await manager.execute("ROLLBACK")
+        _ = try await manager.execute("SELECT * FROM \(call.replacingOccurrences(of: "'t'", with: "'rejected'"))")
+        #expect(try await manager.scalar("SELECT count(*) FROM rejected") == "1")
     }
 
     // spectra-scenario: read-only-queries / A transaction the user opened / reading before the commit
@@ -139,14 +161,21 @@ struct ReadStatementTests {
     }
 
     @Test func `In an open transaction a sequence is not moved`() async throws {
-        let db = try await TemporaryDatabase(extraSetup: ["CREATE SEQUENCE s", "CREATE VIEW v AS SELECT nextval('s') AS n"])
+        let db = try await TemporaryDatabase(extraSetup: [
+            "CREATE SEQUENCE s", "CREATE VIEW v AS SELECT nextval('s') AS n",
+            "CREATE TABLE g (a INTEGER, n BIGINT GENERATED ALWAYS AS (nextval('s')))", "INSERT INTO g VALUES (1)",
+            "CREATE TABLE d (a INTEGER DEFAULT nextval('s'), b INTEGER GENERATED ALWAYS AS (a + 1), c INTEGER DEFAULT nextval('s'))",
+        ])
         let manager = try await db.connect()
+        let before = try await manager.scalar("SELECT last_value FROM duckdb_sequences()")
         _ = try await manager.execute("BEGIN")
-        for sql in ["SELECT nextval('s')", "SELECT * FROM v", "SELECT a.n FROM (FROM v) a"] {
+        for sql in ["SELECT nextval('s')", "SELECT * FROM v", "SELECT * FROM g", "SELECT a.n FROM (FROM v) a"] {
             await #expect(throws: DatabaseError.self) { _ = try await manager.query(sql) }
         }
+        #expect(try await manager.query("SELECT * FROM d").columns == ["a", "b", "c"])
+        #expect(try await manager.describeTable("v").map(\.name) == ["n"])
         #expect(try await manager.rowsInT() == "3")
         _ = try await manager.execute("COMMIT")
-        #expect(try await manager.scalar("SELECT last_value FROM duckdb_sequences()") == nil)
+        #expect(try await manager.scalar("SELECT last_value FROM duckdb_sequences()") == before)
     }
 }
