@@ -84,9 +84,10 @@ struct ReadStatementTests {
     /// The tools put text around the query. An error must not name it, and must not hide behind the one that follows it.
     // spectra-scenario: read-only-queries / Statements that read / errors in the words of DuckDB
     @Test(arguments: [
-        ("SELECT * FROM '@/missing.csv'", "No files found"), ("SELECT * FROM read_csv('@/rows.csv', columns = {'a': 'INTEGER'})", "CSV Error"),
+        ("SELECT * FROM '@/missing.csv'", "No files found"), ("FROM read_parquet('@/rows.csv')", "No magic bytes"), ("FROM read_json('@/rows.csv')", "Malformed JSON"), ("SELECT * FROM read_csv('@/rows.csv', columns = {'a': 'INTEGER'})", "CSV Error"),
         ("SELECT CAST(b AS INTEGER) FROM t", "LINE 1: SELECT CAST(b AS INTEGER) FROM t"), ("SELECT\n  CAST(b AS INTEGER) FROM t", "LINE 2:   CAST(b AS INTEGER) FROM t"),
         ("SELECT a,\n nothing FROM t", "LINE 2:  nothing FROM t"),
+        ("FROM query_table('nothing')", "nothing does not exist"), ("SELECT * FROM t\nWHERE a = (SELECT nothing)", "LINE 2: WHERE a = (SELECT nothing)"),
         ("PRAGMA version('x')", "does not take an argument"), ("PRAGMA database_size(x)", "does not take an argument"), ("PRAGMA table_info", "pragma_table_info"),
     ])
     func `An error names what the user wrote`(sql: String, words: String) async throws {

@@ -95,10 +95,11 @@ struct SideEffects {
     /// Throws when the query uses something that the macros cannot stop.
     func check(_ query: String) throws {
         let text = QueryParser.folded(query)
-        let names = Self.functions.union(Self.functionsOfStatements)
+        let names = Self.functions.union(Self.functionsOfStatements).union(bypasses.isEmpty ? [] : Self.functionsOfTableNames)
         let parameters = inUserTransaction ? Self.parametersForRejectedLines : []
-        // Only DuckDB's parser decides. A text without any of the words is not worth parsing.
-        guard !bypasses.isEmpty || names.union(parameters).contains(where: { text.contains($0) }) else { return }
+        // Only DuckDB's parser decides. A text without any of the words is not worth parsing. In `U&"…"` a name can be
+        // written with escapes.
+        guard !bypasses.isEmpty || names.union(parameters).union(["u&"]).contains(where: { text.contains($0) }) else { return }
         guard let parsed = try QueryParser.names(in: [query])[0] else {
             throw DatabaseError.queryNotAllowed("DuckDB's parser could not take the query apart. Use db_execute.")
         }
@@ -139,22 +140,29 @@ struct SideEffects {
             if !definition.isMacro { found[definition.database] = reason }
         }
         let all = try definitions(on: connection, matching: nil)
-        var open: [(definition: Definition, uses: Set<String>)] = []
+        var open: [(definition: Definition, names: QueryParser.Names)] = []
         for (definition, names) in zip(all, try QueryParser.names(in: all.map { $0.query ?? "" })) {
             if let function = names?.functionsWithSchema.first(where: functions.contains) {
                 add(definition, "The definition of \(definition.name) names \(function)() with its schema.")
             } else if let parameter = names?.parameters.first(where: parameters.contains) {
                 add(definition, "\(definition.name) uses \(parameter), which keeps a table, and the open transaction is not rolled back after the query.")
             } else if let names {
-                open.append((definition, names.tables.union(names.functions)))
+                open.append((definition, names))
             } else {
                 add(definition, "DuckDB does not give the definition of \(definition.name), so it cannot be checked.")
             }
         }
-        // What uses one of them leads there too.
-        while let index = open.firstIndex(where: { !$0.uses.isDisjoint(with: found.keys) }) {
-            let (definition, uses) = open.remove(at: index)
-            if let reason = uses.lazy.compactMap({ found[$0] }).first { add(definition, reason) }
+        guard !found.isEmpty else { return [:] }
+        // What uses one of them leads there too, and so may what names one of these functions with its schema.
+        func reason(_ names: QueryParser.Names) -> String? {
+            if let function = names.functionsWithSchema.first(where: functionsOfTableNames.contains) {
+                return "A definition names \(function)() with its schema, and this database has something that cannot be checked."
+            }
+            return names.tables.union(names.functions).lazy.compactMap { found[$0] }.first
+        }
+        while let index = open.firstIndex(where: { reason($0.names) != nil }) {
+            let (definition, names) = open.remove(at: index)
+            if let reason = reason(names) { add(definition, reason) }
         }
         return found
     }

@@ -185,7 +185,7 @@ id,name
      - the parameters of `read_csv` for rejected lines, in a transaction opened with `db_execute`.
    - If a definition in the database names a function with side effects with its schema, such as `system.main.nextval('s')`, or if there is a view without SQL, these are refused too:
      - everything that has the name of that view, macro or table in any schema, or the name of the database such a view or table is in, and everything that uses it;
-     - `query_table()`, `pragma_show()`, `pragma_table_info()`, `PRAGMA show`, `PRAGMA table_info`, and built-in macros that use them, such as `histogram()`;
+     - `query_table()`, `pragma_show()`, `pragma_table_info()`, `PRAGMA show`, `PRAGMA table_info`, built-in macros that use them, such as `histogram()`, and everything whose definition names one of these functions with its schema;
      - every statement, if DuckDB has a function or view of its own with that name, because DuckDB can use it in any statement.
    - Tables that `read_csv(…, store_rejects = true)` fills are gone after the call. To keep them, run the statement with `db_execute`.
    - While a transaction opened with `db_execute` has not ended, `db_query` reads inside it.

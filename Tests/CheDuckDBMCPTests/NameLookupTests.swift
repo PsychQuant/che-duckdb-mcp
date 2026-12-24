@@ -83,13 +83,14 @@ struct NameLookupTests {
         "CREATE SEQUENCE s", "CREATE VIEW direct AS SELECT system.main.nextval('s') AS n", "CREATE VIEW on_it AS FROM direct", "CREATE VIEW on_that AS FROM on_it",
         "CREATE MACRO number() AS \"system\".main.\"nextval\"('s')", "CREATE MACRO logs() AS TABLE FROM system.main.enable_logging()", "CREATE VIEW on_macro AS SELECT number() AS n",
         "CREATE VIEW in_text AS FROM query('FROM system.main.enable_logging()')", "CREATE TABLE g (a INTEGER, n BIGINT GENERATED ALWAYS AS (system.main.nextval('s')))",
-        "CREATE VIEW \"資料\" AS FROM t",
+        "CREATE VIEW \"資料\" AS FROM t", "CREATE VIEW by_name AS FROM system.main.query_table('on_' || 'it')", "CREATE MACRO read(x) AS TABLE FROM main.query_table(x)", "CREATE VIEW on_read AS FROM read('on_it')",
     ]
 
     // spectra-scenario: read-only-queries / One statement that changes something / a function named with its schema
     @Test(arguments: [
         "SELECT system.main.nextval('s')", "SELECT main.nextval('s')", "FROM system.main.enable_logging()", "FROM direct", "FROM on_it", "FROM on_that", "FROM main.On_That", "FROM test.on_that",
         "SELECT number()", "FROM logs()", "FROM on_macro", "FROM in_text", "FROM g", "SELECT a FROM g", "FROM query_table('on_' || 'that')", "FROM query('FROM ' || 'on_it')", "EXPLAIN FROM on_it", "DESCRIBE on_it", "SUMMARIZE on_it",
+        "FROM system.main.query_table('on_it')", "FROM main.query_table('on_it')", "FROM system.main.pragma_show('on_it')", "FROM system.main.pragma_table_info('on_it')", "FROM by_name", "FROM read('on_it')", "FROM on_read", "FROM system.main.histogram('on_it', n)",
         "FROM pragma_show('on_it')", "PRAGMA table_info(on_it)", "WITH w AS (FROM on_that) FROM t, w",
     ], [false, true])
     func `A function named with its schema is refused`(sql: String, inTransaction: Bool) async throws {
@@ -130,6 +131,30 @@ struct NameLookupTests {
             #expect("\(try #require(error))".contains("duckdb_tables"))
         }
         #expect(try await manager.listTables().map(\.name).contains("t"))
+        #expect(try await manager.loggingIsOff())
+    }
+
+    /// DuckDB has the two but does not take a function with side effects there. If that changes, the check has to change.
+    @Test func `Escaped names and defaults of macros do not name a function`() async throws {
+        let db = try await TemporaryDatabase(extraSetup: ["CREATE SEQUENCE s"])
+        let manager = try await db.connect()
+        for sql in ["FROM system.main.U&\"enable\\005flogging\"()", "FROM system.main.U&\"enable!005flogging\"() UESCAPE '!'"] {
+            await #expect(throws: CheDuckDBMCP.DatabaseError.self) { _ = try await manager.query(sql) }
+        }
+        for value in ["system.main.nextval('s')", "(SELECT count(*) FROM system.main.enable_logging())"] {
+            await #expect(throws: CheDuckDBMCP.DatabaseError.self) { _ = try await manager.execute("CREATE MACRO m(x := \(value)) AS x") }
+            await #expect(throws: CheDuckDBMCP.DatabaseError.self) { _ = try await manager.execute("CREATE MACRO m(x := \(value)) AS TABLE FROM range(x)") }
+        }
+        #expect(try await manager.loggingIsOff())
+    }
+
+    @Test func `Naming query_table with its schema is no reason by itself`() async throws {
+        let db = try await TemporaryDatabase(extraSetup: Self.setup + ["CREATE VIEW copy AS FROM system.main.query_table('t')", "CREATE VIEW note AS SELECT 'system.main.nextval(1)' AS a"])
+        let manager = try await db.connect()
+        for sql in ["FROM copy", "FROM note", "FROM system.main.query_table('t')", "FROM query_table('copy')", "PRAGMA table_info(copy)"] {
+            #expect(try await manager.query(sql).rowCount >= 1, "\(sql)")
+        }
+        await #expect(throws: CheDuckDBMCP.DatabaseError.self) { _ = try await manager.query("FROM system.main.query_table('v')") }
         #expect(try await manager.loggingIsOff())
     }
 

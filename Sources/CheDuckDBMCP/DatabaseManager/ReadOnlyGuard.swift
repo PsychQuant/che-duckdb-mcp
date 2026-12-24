@@ -69,29 +69,31 @@ struct ReadOnlyGuard {
         // It does not fit into them when a comment follows its semicolon.
         let limited = "SELECT * FROM (\n\(StatementText.withoutTerminator(sql))\n) LIMIT \(maxRows)"
         guard (try? QueryParser.isOneQuery(limited)) == true else { return try prepare(sql).execute() }
-        return try Self.namingLines(1) {
-            let statement: PreparedStatement
-            do {
-                statement = try prepare(limited)
-            } catch {
-                // DuckDB can take the text by itself although it refuses it in parentheses.
-                guard let own = try? prepare(sql) else { throw error }
-                statement = own
-            }
-            return try statement.execute()
+        let statement: PreparedStatement
+        do {
+            statement = try prepare(limited)
+        } catch {
+            // DuckDB can take the text by itself although it refuses it in parentheses. If not, the first error is the one
+            // to report: after some errors every other statement only fails because the transaction has ended.
+            guard let own = try? prepare(sql) else { return try Self.namingLines(1) { throw error } }
+            return try own.execute()
         }
+        return try Self.namingLines(1) { try statement.execute() }
     }
 
-    /// Runs `body` and corrects the line that DuckDB's error names, when `offset` lines stand before the text of the user.
+    /// Runs `body` and corrects the line that DuckDB's error shows, when `offset` lines stand before the text of the user.
     private static func namingLines<Result>(_ offset: Int, _ body: () throws -> Result) throws -> Result {
         do {
             return try body()
         } catch {
             let message = DatabaseManager.extractMessage(from: error)
             guard offset > 0, let mark = message.range(of: "\nLINE ", options: [.literal, .backwards]),
-                let end = message[mark.upperBound...].firstIndex(of: ":"), let line = Int(message[mark.upperBound..<end]), line > offset
+                let end = message[mark.upperBound...].firstIndex(of: ":"), let line = Int(message[mark.upperBound..<end])
             else { throw DatabaseManager.readError(message) }
-            throw DatabaseManager.readError(message.replacingCharacters(in: mark.upperBound..<end, with: String(line - offset)))
+            // An error in something the query leads to can point to the start of the whole text, which is not the user's.
+            throw DatabaseManager.readError(line > offset
+                ? message.replacingCharacters(in: mark.upperBound..<end, with: String(line - offset))
+                : message[..<mark.lowerBound].trimmingCharacters(in: .newlines))
         }
     }
 

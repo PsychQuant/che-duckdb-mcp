@@ -185,7 +185,7 @@ id,name
      - 以 `db_execute` 開啟的交易裡，`read_csv` 用來保留錯誤列的參數。
    - 資料庫裡有定義把有副作用的函式連同 schema 寫出來（例如 `system.main.nextval('s')`），或有不經 SQL 建立的檢視表時，另外拒絕：
      - 任何 schema 裡與那個檢視表、巨集或資料表同名的對象、與那個檢視表或資料表所在資料庫同名的對象，以及用到它們的對象；
-     - `query_table()`、`pragma_show()`、`pragma_table_info()`、`PRAGMA show`、`PRAGMA table_info`，以及用到它們的內建巨集，例如 `histogram()`；
+     - `query_table()`、`pragma_show()`、`pragma_table_info()`、`PRAGMA show`、`PRAGMA table_info`，用到它們的內建巨集（例如 `histogram()`），以及定義裡把這些函式連同 schema 寫出來的對象；
      - 那個名稱與 DuckDB 自己的函式或檢視表相同時，所有敘述都拒絕，因為 DuckDB 在任何敘述裡都可能用到它。
    - `read_csv(…, store_rejects = true)` 寫入的資料表在呼叫結束後不會留下；要保留請用 `db_execute` 執行。
    - 以 `db_execute` 開啟的交易還沒結束時，`db_query` 在該交易內讀取。
