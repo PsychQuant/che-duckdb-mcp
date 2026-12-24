@@ -18,6 +18,14 @@ let package = Package(
                 .product(name: "DuckDB", package: "duckdb-swift")
             ],
             path: "Sources/CheDuckDBMCP"
+        ),
+        .testTarget(
+            name: "CheDuckDBMCPTests",
+            dependencies: [
+                "CheDuckDBMCP",
+                .product(name: "DuckDB", package: "duckdb-swift")
+            ],
+            path: "Tests/CheDuckDBMCPTests"
         )
     ]
 )
