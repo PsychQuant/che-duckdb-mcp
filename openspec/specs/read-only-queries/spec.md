@@ -114,7 +114,7 @@ The decision SHALL be the same each time the same text is sent to the same datab
 ##### Example: a function named with its schema
 
 - **GIVEN** the database of the examples with a view on `system.main.nextval('s')`, views on that view, macros that name `nextval` and `enable_logging` with their schema, and a view on `query('FROM system.main.enable_logging()')`
-- **WHEN** `db_query` gets `SELECT system.main.nextval('s')`, `FROM system.main.enable_logging()`, or a query of one of the views or macros, also through `query_table()`, and also in a transaction the user opened
+- **WHEN** `db_query` gets `SELECT system.main.nextval('s')`, `FROM system.main.enable_logging()`, or a query of one of the views or macros, also through `query_table()` or `system.main.query_table()`, and also in a transaction the user opened
 - **THEN** each call is refused, the sequence has not moved and logging is still off
 
 ---
@@ -167,7 +167,7 @@ The decision SHALL be the same each time the same text is sent to the same datab
 
 - **GIVEN** the database of the examples
 - **WHEN** `db_query` gets a query of a file that does not exist, `SELECT CAST(b AS INTEGER) FROM t`, a query with an unknown column in its second line, or `PRAGMA version('x')`
-- **THEN** the call fails with DuckDB's own message, whose line number is the one in the text of the user, or with the message that the PRAGMA takes no argument
+- **THEN** the call fails with DuckDB's own message, which shows the line in the text of the user or no line, or with the message that the PRAGMA takes no argument
 
 #### Scenario: A transaction the user opened
 
@@ -260,7 +260,7 @@ Some statements can lead past the check, so `db_query` SHALL refuse the followin
 - When such a view exists, or a definition that names a function with side effects with its schema, such as `system.main.nextval('s')`:
   - everything that has the name of that view, macro or table in any schema, or of the database a view or table of this kind is in, and everything whose definition uses such a name;
   - every statement, when that name is also the name of a function or view of DuckDB, because DuckDB can use it in any statement;
-  - `query_table()`, `pragma_show()`, `pragma_table_info()`, the PRAGMAs `show` and `table_info`, and the built-in macros that use them, such as `histogram()`.
+  - `query_table()`, `pragma_show()`, `pragma_table_info()`, the PRAGMAs `show` and `table_info`, the built-in macros that use them, such as `histogram()`, and everything whose definition names one of these functions with its schema.
 - A `PIVOT` without an `IN` list, which DuckDB turns into several statements.
 - A `PRAGMA` that is not one of `collations`, `database_list`, `database_size`, `metadata_info`, `platform`, `show`, `show_databases`, `show_tables`, `show_tables_expanded`, `table_info`, `user_agent` and `version`.
 - The parameters of `read_csv` for rejected lines, in a transaction the user opened.
