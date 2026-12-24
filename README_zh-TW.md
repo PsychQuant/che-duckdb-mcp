@@ -173,10 +173,10 @@ id,name
 
 ## 安全考量
 
-1. **查詢工具只讀取**：`db_query` 與 `db_describe` 一次只執行一個敘述，而且只執行會讀取的敘述，與資料庫是否以唯讀模式開啟無關。判斷依據是 DuckDB 的 parser、唯讀交易與 DuckDB 對該敘述的執行計畫，不是搜尋文字。
+1. **查詢工具只讀取**：`db_query` 與 `db_describe` 一次只執行一個敘述，而且只執行會讀取的敘述，與資料庫是否以唯讀模式開啟無關。由 DuckDB 的 parser 判斷這段文字是什麼敘述、用到哪些函式、檢視表與巨集，並在唯讀交易裡執行；不靠搜尋文字判斷。
    - 可以執行：`SELECT`、`WITH`、`FROM`、`VALUES`、`SHOW`、`DESCRIBE`、`SUMMARIZE`、有 `IN` 清單的 `PIVOT`、對以上敘述的 `EXPLAIN`，以及這些 PRAGMA：`collations`、`database_list`、`database_size`、`metadata_info`、`platform`、`show`、`show_databases`、`show_tables`、`show_tables_expanded`、`table_info`、`user_agent`、`version`。可以讀取 CSV、Parquet 等檔案。
-   - 拒絕執行：一次多個敘述，以及任何會改動資料、設定、附加的資料庫、extension 或檔案的敘述，例如 `COPY … TO`、`EXPORT`、`ATTACH`、`SET`、`nextval`、`enable_logging()`。這些請用 `db_execute`。
-   - 以 `db_execute` 開啟的交易還沒結束時，`db_query` 在該交易內讀取；資料庫裡有 sequence 時，會要求先 `COMMIT` 或 `ROLLBACK`。
+   - 拒絕執行：一次多個敘述，以及任何會改動資料、設定、附加的資料庫、extension 或檔案的敘述，例如 `COPY … TO`、`EXPORT`、`ATTACH`、`SET`、`nextval`、`enable_logging()`，經由檢視表或巨集呼叫也一樣。`query('…')` 也會拒絕，因為它在執行時才組出敘述；請直接寫那個敘述。其他情況請用 `db_execute`。
+   - 以 `db_execute` 開啟的交易還沒結束時，`db_query` 在該交易內讀取。
 2. **列數上限**：`db_query` 最多返回 `limit` 列（預設 1000），敘述自己有 `LIMIT` 時也一樣
 3. **唯讀模式**：`read_only: true` 時由 DuckDB 以唯讀方式開啟檔案，並拒絕 `db_execute`；檔案必須已經存在。記憶體資料庫沒有這種模式，`read_only: true` 只會拒絕 `db_execute`。
 4. **僅限本地檔案**：`db_connect` 只開啟本地檔案，不支援遠端連線

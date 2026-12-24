@@ -36,8 +36,10 @@ struct ReadStatementTests {
         ("PRAGMA show_databases", 1), ("PRAGMA show_tables_expanded", 1), ("PRAGMA platform", 1), ("PRAGMA user_agent", 1),
         ("PRAGMA metadata_info", 1), ("PRAGMA collations", 1),
         ("SELECT * FROM t;", 3), ("SELECT * FROM t; -- limit", 3), ("SELECT * FROM t -- limit", 3), ("/* a */ SELECT * FROM t ; ", 3),
-        ("SELECT * FROM query('SELECT * FROM t')", 3), ("SELECT * FROM range(3)", 3), ("SELECT * FROM t, LATERAL (SELECT a + 1)", 3),
+        ("SELECT * FROM query_table('t')", 3), ("SELECT * FROM range(3)", 3), ("SELECT * FROM t, LATERAL (SELECT a + 1)", 3),
         ("SELECT 'DROP TABLE t; COPY t TO x' AS text", 1), ("SELECT 'enable_logging()' AS text", 1),
+        ("SELECT a AS query, a AS checkpoint FROM t", 3), ("SELECT \(Array(repeating: "a", count: 100).joined(separator: " + ")) FROM t", 3),
+        ("\(Array(repeating: "SELECT 1", count: 100).joined(separator: " UNION ALL "))", 100),
     ] as [(String, Int)])
     func `Statements that read return rows`(sql: String, atLeast: Int) async throws {
         let db = try await TemporaryDatabase()
@@ -84,6 +86,17 @@ struct ReadStatementTests {
         #expect("\(try #require(error))".contains("PIVOT with an IN list"))
     }
 
+    @Test func `One view with side effects does not keep the others from being read`() async throws {
+        let db = try await TemporaryDatabase(extraSetup: [
+            "CREATE SEQUENCE s", "CREATE VIEW v AS SELECT nextval('s') AS n", "CREATE VIEW \"query log\" AS SELECT a AS query, b AS nextval FROM t",
+        ])
+        let manager = try await db.connect()
+        for sql in ["SELECT query, nextval FROM \"query log\"", "SELECT v.a FROM t AS v", "SELECT * FROM information_schema.tables", "SELECT * FROM duckdb_columns", "SHOW TABLES"] {
+            #expect(try await manager.query(sql).rowCount >= 3)
+        }
+        #expect(try await manager.describeTable("\"query log\"").map(\.name) == ["query", "nextval"])
+    }
+
     @Test func `Temporary tables and settings of the session are visible`() async throws {
         let db = try await TemporaryDatabase()
         let manager = try await db.connect()
@@ -125,13 +138,15 @@ struct ReadStatementTests {
         #expect(try await manager.rowsInT() == "3")
     }
 
-    @Test func `In an open transaction a database with sequences is not queried`() async throws {
-        let db = try await TemporaryDatabase(extraSetup: ["CREATE SEQUENCE s"])
+    @Test func `In an open transaction a sequence is not moved`() async throws {
+        let db = try await TemporaryDatabase(extraSetup: ["CREATE SEQUENCE s", "CREATE VIEW v AS SELECT nextval('s') AS n"])
         let manager = try await db.connect()
         _ = try await manager.execute("BEGIN")
-        let error = await #expect(throws: DatabaseError.self) { _ = try await manager.query("SELECT nextval('s')") }
-        #expect("\(try #require(error))".contains("COMMIT"))
-        _ = try await manager.execute("COMMIT")
+        for sql in ["SELECT nextval('s')", "SELECT * FROM v", "SELECT a.n FROM (FROM v) a"] {
+            await #expect(throws: DatabaseError.self) { _ = try await manager.query(sql) }
+        }
         #expect(try await manager.rowsInT() == "3")
+        _ = try await manager.execute("COMMIT")
+        #expect(try await manager.scalar("SELECT last_value FROM duckdb_sequences()") == nil)
     }
 }

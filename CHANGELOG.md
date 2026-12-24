@@ -9,13 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **`db_query` and `db_describe` only read** (PsychQuant/che-duckdb-mcp#3). Both could drop tables and write files, for example with `SELECT 1 LIMIT 1; DROP TABLE a`. They now run one statement, and only if DuckDB's parser, a read-only transaction and DuckDB's plan show that it reads. This does not depend on `read_only`.
+- **`db_query` and `db_describe` only read** (PsychQuant/che-duckdb-mcp#3). Both could drop tables and write files, for example with `SELECT 1 LIMIT 1; DROP TABLE a`. They now run one statement, and only if DuckDB's parser finds that it is a query that names nothing with side effects, in a read-only transaction. This does not depend on `read_only`.
 - **`db_connect` with `read_only: true` opens the file in DuckDB's read-only mode**. Before, only `db_execute` looked at the flag. The file must now exist; before, a missing file was created.
 
 ### Changed
 
 - `db_query` returns at most `limit` rows whatever the text contains. Before, the word `limit` anywhere in the text switched the limit off in DuckDB, and the rows were cut off only after all of them had been produced. A negative `limit` is an error; before, it ended the server.
 - `EXPLAIN` and the PRAGMAs that only report now work in `db_query` without the word `limit` in the text. Other PRAGMAs are refused.
+- `db_query` refuses `query('…')`, a `PIVOT` without an `IN` list, and views or macros that call functions with side effects.
 - The markdown output of a result that was cut off says that there are more rows, not how many.
 
 ### Fixed

@@ -219,14 +219,16 @@ public actor DatabaseManager {
             sql += " AND table_type = 'BASE TABLE'"
         }
 
-        if let schema = schema {
-            sql += " AND table_schema = '\(schema.replacingOccurrences(of: "'", with: "''"))'"
+        if schema != nil {
+            sql += " AND table_schema = $1"
         }
 
         sql += " ORDER BY table_schema, table_name"
 
         do {
-            let result = try conn.query(sql)
+            let statement = try PreparedStatement(connection: conn, query: sql)
+            if let schema { try statement.bind(schema, at: 1) }
+            let result = try statement.execute()
             var tables: [TableInfo] = []
 
             let schemaCol = result[DBInt(0)].cast(to: String.self)

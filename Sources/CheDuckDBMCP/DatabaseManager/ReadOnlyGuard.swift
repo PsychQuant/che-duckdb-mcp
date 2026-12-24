@@ -3,30 +3,26 @@ import Foundation
 
 /// Runs statements for the tools that only read (`db_query`, `db_describe`).
 ///
-/// The decision comes from what DuckDB parsed and planned, never from a search in the text:
-/// 1. DuckDB's parser says whether the text is one query, before anything else happens with it: preparing an
+/// The decision comes from what DuckDB's parser finds in the text, never from a search in the text:
+/// 1. The text has to be one query. The parser says so before anything else happens with it: preparing an
 ///    `EXPORT DATABASE` already creates the folder.
-/// 2. Everything runs in a read-only transaction, in which DuckDB refuses changes to the data. That covers changes
-///    inside a query, such as `nextval` or a common table expression with `INSERT`.
-/// 3. DuckDB's plan names every table function that will run, also behind a view, a macro or `query()`. The ones that
-///    change the engine or write files are refused; neither the parser nor the transaction stops those.
+/// 2. The query must not name a function that changes the engine or writes files, nor a view or a macro whose
+///    definition does. Names are checked, not DuckDB's plan: a plan can differ from the one that runs later, by chance
+///    (`random()`), because a function sees the text it runs in (`current_query()`), or because the optimizer dropped
+///    a branch.
+/// 3. It runs in a read-only transaction, in which DuckDB itself refuses changes to the data.
 ///
 /// This is not a sandbox: a query can read every file the process can read, and functions of extensions that the user
 /// loaded are not known here.
 struct ReadOnlyGuard {
-    /// Table functions of the pinned engine that change something, in the spelling of the plan. When duckdb-swift is
-    /// upgraded, a test fails until the functions that are new in the engine have been reviewed.
+    /// Functions of the pinned engine that change something, and `query`, which puts a statement together while it runs.
+    /// When duckdb-swift is upgraded, a test fails until the functions that are new in the engine have been reviewed.
     static let functionsWithSideEffects: Set<String> = [
-        "ENABLE_PROFILING", "DISABLE_PROFILING", "ENABLE_LOGGING", "DISABLE_LOGGING", "TRUNCATE_DUCKDB_LOGS",
-        "CHECKPOINT", "FORCE_CHECKPOINT",
-        // Runs a statement on a connection of its own, which neither the transaction nor the plan covers.
-        "JSON_EXECUTE_SERIALIZED_SQL",
-    ]
-
-    /// Operators of DuckDB's plan that write. Needed inside a transaction the user opened, which is not read-only.
-    private static let writingOperators: Set<String> = [
-        "INSERT", "BATCH_INSERT", "DELETE", "UPDATE", "MERGE_INTO", "COPY_TO_FILE", "BATCH_COPY_TO_FILE",
-        "CREATE_TABLE", "CREATE_TABLE_AS", "BATCH_CREATE_TABLE_AS",
+        "enable_profiling", "disable_profiling", "enable_logging", "disable_logging", "truncate_duckdb_logs", "write_log",
+        "checkpoint", "force_checkpoint",
+        // The read-only transaction refuses it too, but not a transaction the user opened.
+        "nextval",
+        "json_execute_serialized_sql", "query",
     ]
 
     /// `PRAGMA`s that only report, and the query each one stands for. DuckDB does not plan the `PRAGMA` form, so it
@@ -53,16 +49,7 @@ struct ReadOnlyGuard {
     /// Runs `body` in a read-only transaction, or in the transaction the user has open.
     static func run<Result>(on connection: Connection, _ body: (ReadOnlyGuard) throws -> Result) throws -> Result {
         let session = ReadOnlyGuard(connection: connection)
-        if try session.userTransactionIsOpen() {
-            // `nextval` changes a sequence and does not show in a plan.
-            guard try session.string("SELECT count(*)::VARCHAR FROM system.main.duckdb_sequences()") == "0" else {
-                throw DatabaseError.queryNotAllowed("""
-                    A transaction opened with db_execute has not ended, and the database has sequences. In that state \
-                    a query cannot be kept from changing them. Run COMMIT or ROLLBACK with db_execute first.
-                    """)
-            }
-            return try body(session)
-        }
+        if try session.userTransactionIsOpen() { return try body(session) }
         try connection.execute("BEGIN TRANSACTION READ ONLY")
         do {
             let result = try body(session)
@@ -79,11 +66,16 @@ struct ReadOnlyGuard {
     /// out: inside a transaction it fails and takes the user's transaction with it.
     private func userTransactionIsOpen() throws -> Bool {
         let sql = "SELECT system.main.current_transaction_id()::VARCHAR"
-        return try string(sql) == string(sql)
+        return try rows(sql) == rows(sql)
     }
 
-    private func string(_ sql: String) throws -> String? {
-        try connection.query(sql)[0].cast(to: String.self)[0]
+    /// The rows of a query of this type; every column has to be text. `text` is bound to `$1`.
+    private func rows(_ sql: String, text: String? = nil) throws -> [[String?]] {
+        let statement = try PreparedStatement(connection: connection, query: sql)
+        if let text { try statement.bind(text, at: 1) }
+        let result = try statement.execute()
+        let columns = (0..<result.columnCount).map { result[$0].cast(to: String.self) }
+        return (0..<result.rowCount).map { row in columns.map { $0[row] } }
     }
 
     // MARK: - Checking
@@ -93,45 +85,35 @@ struct ReadOnlyGuard {
         if let query = try Self.queryForPragma(sql) {
             return try read(query, maxRows: maxRows)
         }
-        let parsed = try parse(sql)
-        guard parsed != .somethingElse else {
-            return try prepareExplain(sql).execute()
+        guard try isOneQuery(sql) else {
+            return try execute(checkedExplain(sql))
         }
-        if let maxRows, parsed == .query {
+        try checkNames(in: sql)
+        if let maxRows {
             // Safe only because the text is known to be one query: parentheses cannot turn it into something else.
             // It does not fit into them when a comment follows its semicolon.
             let limited = "SELECT * FROM (\(Self.withoutTerminator(sql))\n) LIMIT \(maxRows)"
-            if (try? parse(limited)) == .query {
-                return try prepareQuery(limited).execute()
+            if (try? isOneQuery(limited)) == true {
+                return try execute(limited)
             }
         }
-        return try prepareQuery(sql).execute()
+        return try execute(sql)
     }
 
-    /// Prepares a text that is one query, and throws unless its plan only reads.
-    private func prepareQuery(_ sql: String) throws -> PreparedStatement {
-        let operators = try plannedOperators(of: sql)
-        if let function = operators.first(where: Self.functionsWithSideEffects.contains) {
-            throw DatabaseError.queryNotAllowed("""
-                The table function \(function.lowercased()) changes the engine or its files. Use db_execute.
-                """)
-        }
-        if operators.contains(where: Self.writingOperators.contains) {
-            throw DatabaseError.queryNotAllowed("The query changes data. Use db_execute.")
-        }
-        return try PreparedStatement(connection: connection, query: sql)
+    /// Prepared, not passed to `query`, which would run a second statement.
+    private func execute(_ sql: String) throws -> ResultSet {
+        try PreparedStatement(connection: connection, query: sql).execute()
     }
 
     /// `EXPLAIN ANALYZE` runs what it explains. So the explained text is checked on its own, and the statement that runs
     /// is put together from the parts that were checked.
-    private func prepareExplain(_ sql: String) throws -> PreparedStatement {
+    private func checkedExplain(_ sql: String) throws -> String {
         guard let match = Self.withoutLeadingComments(sql).wholeMatch(of: Self.explain) else { throw Self.notAQuery }
         let explained = Self.withoutLeadingComments(String(match.explained))
-        guard try parse(explained) != .somethingElse else { throw Self.notAQuery }
-        _ = try prepareQuery(explained)
+        guard try isOneQuery(explained) else { throw Self.notAQuery }
+        try checkNames(in: explained)
         let options = match.options.map { " \($0)" } ?? ""
-        return try PreparedStatement(
-            connection: connection, query: "EXPLAIN\(match.analyze == nil ? "" : " ANALYZE")\(options) \(explained)")
+        return "EXPLAIN\(match.analyze == nil ? "" : " ANALYZE")\(options) \(explained)"
     }
 
     private static let notAQuery = DatabaseError.queryNotAllowed("""
@@ -139,84 +121,114 @@ struct ReadOnlyGuard {
         PIVOT with an IN list, EXPLAIN of one of these, or a PRAGMA that only reports. Use db_execute for everything else.
         """)
 
-    // MARK: - What DuckDB says about a statement
+    // MARK: - What DuckDB's parser says about a text
 
-    private enum Parsed {
-        /// One query.
-        case query
-        /// A query with a part the parser cannot write as JSON, such as a common table expression with `INSERT`. The
-        /// transaction and the plan judge it, and DuckDB refuses to prepare it when a second statement follows.
-        case unusualQuery
-        /// Another type of statement, or several statements.
-        case somethingElse
+    /// Whether the text is exactly one query. Nothing but the parser sees the text. Throws the parser's message when the
+    /// text is not SQL.
+    private func isOneQuery(_ sql: String) throws -> Bool {
+        // DuckDB reads a statement only up to this character.
+        guard !sql.utf8.contains(0) else { throw DatabaseError.queryFailed("The text contains a NUL character") }
+        // The parser writes queries as JSON and refuses every other type of statement, and a query that changes data in a
+        // common table expression. The functions are qualified because the opened file can have macros of these names.
+        let answer = try rows("""
+            SELECT system.main.json_array_length(answer, '$.statements')::VARCHAR,
+                   system.main.json_extract_string(answer, '$.error_type'),
+                   system.main.json_extract_string(answer, '$.error_message')
+            FROM (SELECT system.main.json_serialize_sql($1::VARCHAR) AS answer)
+            """, text: sql)[0]
+        if let type = answer[1], ["parser", "syntax"].contains(type) {
+            throw DatabaseError.queryFailed("Parser Error: \(answer[2] ?? "")")
+        }
+        if answer[0] == "0" { throw DatabaseError.queryFailed("No statement in the text") }
+        return answer[0] == "1"
     }
 
-    /// What DuckDB's parser finds in the text. Nothing but the parser sees the text. Throws the parser's message when
-    /// the text is not SQL.
-    private func parse(_ sql: String) throws -> Parsed {
-        // The parser serializes queries and refuses to serialize every other type of statement. The names are
-        // qualified because a macro in the opened file could have the same name.
-        let literal = "'\(sql.replacingOccurrences(of: "'", with: "''"))'"
-        let json = try string("SELECT system.main.json_serialize_sql(\(literal))::VARCHAR")
-        guard let answer = try? JSONDecoder().decode(ParserAnswer.self, from: Data((json ?? "").utf8)) else {
-            return .somethingElse
+    /// Throws when a query names something that has side effects.
+    private func checkNames(in query: String) throws {
+        // Every text in the parsed query, with the name of its field: functions, tables, columns and constants.
+        let texts = try rows("""
+            SELECT key::VARCHAR, atom::VARCHAR FROM system.main.json_tree(system.main.json_serialize_sql($1::VARCHAR))
+            WHERE type = 'VARCHAR'
+            """, text: query).map { (field: $0[0], text: Self.decoded($0[1] ?? "").lowercased()) }
+        let functions = Set(texts.lazy.filter { $0.field == "function_name" }.map(\.text))
+        if let function = Self.functionsWithSideEffects.first(where: functions.contains) {
+            throw Self.refusal(of: function)
         }
-        if let statements = answer.statements {
-            if statements.isEmpty { throw DatabaseError.queryFailed("No statement in the text") }
-            return statements.count == 1 ? .query : .somethingElse
-        }
-        switch answer.errorType {
-        case "parser", "syntax":
-            throw DatabaseError.queryFailed("Parser Error: \(answer.errorMessage ?? "")")
-        case "serialization":
-            return .unusualQuery
-        default:
-            return .somethingElse
-        }
-    }
-
-    private struct ParserAnswer: Decodable {
-        struct Statement: Decodable {}
-        let statements: [Statement]?
-        let errorType: String?
-        let errorMessage: String?
-
-        enum CodingKeys: String, CodingKey {
-            case statements, errorType = "error_type", errorMessage = "error_message"
-        }
-    }
-
-    /// The names of all operators and table functions in DuckDB's plan of a query, which does not run.
-    private func plannedOperators(of sql: String) throws -> Set<String> {
-        // Prepared, not passed to `query`, which would run a second statement.
-        let result = try PreparedStatement(connection: connection, query: "EXPLAIN (FORMAT JSON) \(sql)").execute()
-        let keys = result[0].cast(to: String.self), plans = result[1].cast(to: String.self)
-        var names: Set<String> = []
-        var finalPlanSeen = false
-        for row in 0..<result.rowCount {
-            guard let data = plans[row]?.data(using: .utf8), let nodes = try? JSONDecoder().decode([PlanNode].self, from: data) else {
-                throw Self.unreadablePlan
+        for name in try namesThatCallFunctionsWithSideEffects() {
+            // A macro is also called without parentheses, like current_date, and is a column to the parser then.
+            if texts.contains(where: { $0.text == name.text && (name.isMacro || $0.field == "table_name") }) {
+                throw Self.refusal(of: name.function, through: name.text)
             }
-            // Which plans are printed depends on the setting explain_output.
-            finalPlanSeen = finalPlanSeen || ["physical_plan", "logical_opt"].contains(keys[row])
-            nodes.forEach { $0.collectNames(into: &names) }
         }
-        guard finalPlanSeen else { throw Self.unreadablePlan }
-        return names
     }
 
-    private static let unreadablePlan = DatabaseError.queryNotAllowed("""
-        DuckDB's plan of the statement could not be read, so it cannot be shown that the statement only reads.
-        """)
+    /// A view or macro whose definition leads to a function with side effects.
+    private struct IndirectName {
+        let text: String
+        let isMacro: Bool
+        let function: String
 
-    private struct PlanNode: Decodable {
-        let name: String
-        let children: [PlanNode]
-
-        func collectNames(into names: inout Set<String>) {
-            names.insert(name.trimmingCharacters(in: .whitespaces).uppercased())
-            children.forEach { $0.collectNames(into: &names) }
+        /// Whether a definition, as DuckDB writes it, contains the name as a word.
+        func occurs(in definition: String) -> Bool {
+            let quoted = text.replacingOccurrences(of: "\"", with: "\"\"", options: .literal)
+            guard quoted.utf8.allSatisfy(Self.isWord) else { return definition.contains(quoted) }
+            return definition.utf8.split(whereSeparator: { !Self.isWord($0) }).contains { $0.elementsEqual(quoted.utf8) }
         }
+
+        /// Whether a definition calls a function of this name.
+        func isCalled(in definition: String) -> Bool {
+            ["(", "\"("].contains { end in
+                definition.ranges(of: text + end).contains { range in
+                    definition.utf8[..<range.lowerBound].last.map { !Self.isWord($0) } ?? true
+                }
+            }
+        }
+
+        private static func isWord(_ byte: UInt8) -> Bool {
+            byte == UInt8(ascii: "_") || (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte)
+                || (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(byte)
+        }
+    }
+
+    private func namesThatCallFunctionsWithSideEffects() throws -> [IndirectName] {
+        var definitions = try rows("""
+            SELECT view_name, sql, 'view', database_name FROM system.main.duckdb_views()
+            UNION ALL
+            SELECT function_name, macro_definition, 'macro', database_name FROM system.main.duckdb_functions()
+            WHERE macro_definition IS NOT NULL
+            """).map { row in
+                (name: (row[0] ?? "").lowercased(), text: (row[1] ?? "").lowercased(), isMacro: row[2] == "macro",
+                 isBuiltIn: row[3] == "system")
+            }
+        var found: [IndirectName] = []
+        /// Moves every definition that leads to a function to `found`, and returns how many did.
+        func move(_ function: (_ text: String, _ isBuiltIn: Bool) -> String?) -> Int {
+            let before = found.count
+            definitions.removeAll { definition in
+                guard let function = function(definition.text, definition.isBuiltIn) else { return false }
+                found.append(IndirectName(text: definition.name, isMacro: definition.isMacro, function: function))
+                return true
+            }
+            return found.count - before
+        }
+        let direct = Self.functionsWithSideEffects.map { IndirectName(text: $0, isMacro: true, function: $0) }
+        guard move({ text, _ in direct.first { $0.isCalled(in: text) }?.function }) > 0 else { return [] }
+        // Reads the views whose names it is given.
+        found.append(IndirectName(text: "query_table", isMacro: true, function: found[0].function))
+        // A built-in view or macro can call a macro of the user by accident of its name, but does not read their views.
+        while move({ text, isBuiltIn in found.first { ($0.isMacro || !isBuiltIn) && $0.occurs(in: text) }?.function }) > 0 {}
+        return found
+    }
+
+    private static func refusal(of function: String, through name: String? = nil) -> DatabaseError {
+        let reason = function == "query"
+            ? "query() puts a statement together while it runs, so it cannot be checked. Write the statement itself, or use db_execute."
+            : "The function \(function)() changes the engine, its files or a sequence. Use db_execute."
+        return .queryNotAllowed(name.map { "\($0) can lead to \(function)(). " + reason } ?? reason)
+    }
+
+    private static func decoded(_ json: String) -> String {
+        (try? JSONDecoder().decode(String.self, from: Data(json.utf8))) ?? json
     }
 
     // MARK: - Text
@@ -239,7 +251,8 @@ struct ReadOnlyGuard {
         let argument = match.argument.map(String.init) ?? ""
         let isBareName = argument.wholeMatch(of: #/\s*[A-Za-z_][\w.]*\s*/#) != nil
         return query.replacingOccurrences(
-            of: "%@", with: isBareName ? "'\(argument.trimmingCharacters(in: .whitespacesAndNewlines))'" : argument)
+            of: "%@", with: isBareName ? "'\(argument.trimmingCharacters(in: .whitespacesAndNewlines))'" : argument,
+            options: .literal)
     }
 
     private static func withoutLeadingComments(_ sql: String) -> String {

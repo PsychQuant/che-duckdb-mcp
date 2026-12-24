@@ -8,21 +8,17 @@ struct RefusedStatementTests {
     /// Everything a refused statement could have changed and a query can see.
     private struct State: Equatable {
         let files: [String]
-        let answers: [String?]
+        let answers: [[String?]]
 
         init(_ db: TemporaryDatabase, _ manager: DatabaseManager) async throws {
             files = try db.listing()
-            var answers: [String?] = []
-            for sql in [
-                "SELECT string_agg(a || b, ',' ORDER BY a) FROM t",
-                "SELECT string_agg(database_name || schema_name || table_name, ',' ORDER BY ALL) FROM duckdb_tables()",
-                "SELECT string_agg(database_name, ',' ORDER BY database_name) FROM duckdb_databases()",
-                "SELECT string_agg(name || '=' || coalesce(value, ''), ',' ORDER BY name) FROM duckdb_settings()",
-                "SELECT string_agg(sequence_name || coalesce(last_value, 0), ',' ORDER BY ALL) FROM duckdb_sequences()",
-            ] {
-                answers.append(try await manager.scalar(sql))
-            }
-            self.answers = answers
+            answers = try await manager.query("""
+                SELECT (SELECT string_agg(a || b, ',' ORDER BY a) FROM t),
+                    (SELECT string_agg(database_name || schema_name || table_name, ',' ORDER BY database_name, schema_name, table_name) FROM duckdb_tables()),
+                    (SELECT string_agg(database_name, ',' ORDER BY database_name) FROM duckdb_databases()),
+                    (SELECT string_agg(name || '=' || coalesce(value, ''), ',' ORDER BY name) FROM duckdb_settings()),
+                    (SELECT string_agg(sequence_name || coalesce(last_value, 0), ',' ORDER BY sequence_name) FROM duckdb_sequences())
+                """).rows
         }
     }
 
@@ -79,7 +75,7 @@ struct RefusedStatementTests {
         #expect("\(try #require(error))".contains("db_execute"))
     }
 
-    // spectra-scenario: read-only-queries / One statement that changes something / table functions with side effects
+    // spectra-scenario: read-only-queries / One statement that changes something / functions with side effects
     @Test(arguments: [
         "SELECT * FROM enable_profiling(save_location := '@/leak.json')",
         "SELECT * FROM disable_profiling()",
@@ -93,28 +89,62 @@ struct RefusedStatementTests {
         "SELECT * FROM logs",
         "SELECT * FROM json_execute_serialized_sql(json_serialize_sql('SELECT * FROM enable_logging()'))",
         "EXPLAIN ANALYZE SELECT * FROM enable_logging()",
-        "SUMMARIZE SELECT * FROM enable_logging()",
+        "SUMMARIZE SELECT * FROM enable_logging()", "SUMMARIZE logs", "SELECT * FROM main.LOGS",
+        "SELECT * FROM system.main.\"Enable_Logging\"()", "WITH w AS (SELECT * FROM enable_logging()) SELECT * FROM t",
+        "SELECT write_log('x')",
+        "SELECT * FROM \"on \"\"logs\"\"\"", "SELECT * FROM started()", "SELECT * FROM query_table('logs')", "SELECT counted('logs')",
     ])
-    func `A table function with side effects is refused`(sql: String) async throws {
-        _ = try await expectRefused(sql, setup: ["CREATE VIEW logs AS SELECT * FROM enable_logging()"])
+    func `A function with side effects is refused`(sql: String) async throws {
+        _ = try await expectRefused(sql, setup: [
+            "CREATE VIEW logs AS SELECT * FROM enable_logging()",
+            "CREATE VIEW \"on \"\"logs\"\"\" AS FROM logs",
+            "CREATE MACRO started() AS TABLE FROM \"on \"\"logs\"\"\"",
+            "CREATE MACRO counted(x) AS (SELECT count(*) FROM query_table(x))",
+        ])
+    }
+
+    // spectra-scenario: read-only-queries / One statement that changes something / a function chosen while the query runs
+    /// What such a query does can differ between a check and the run: by chance, because the function sees the text it
+    /// runs in, or because the optimizer drops a branch. The answer must not depend on any of these.
+    @Test(arguments: [
+        "SELECT * FROM query(CASE WHEN random() < 0.5 THEN 'SELECT 1' ELSE 'SELECT * FROM enable_logging()' END)",
+        "SELECT now(), * FROM query(CASE WHEN random() < 0.5 THEN 'SELECT 1' ELSE 'SELECT * FROM enable_logging()' END)",
+        "SELECT * FROM query(CASE WHEN current_query() LIKE 'EXPLAIN%' THEN 'SELECT 1' ELSE 'SELECT * FROM enable_logging()' END)",
+        "SELECT * FROM enable_logging() WHERE current_query() NOT LIKE 'EXPLAIN%'",
+        "SELECT * FROM enable_logging() WHERE false", "SELECT * FROM chosen",
+    ])
+    func `A query that could pass a check and then do something else is refused`(sql: String) async throws {
+        let db = try await TemporaryDatabase(extraSetup: [
+            "CREATE VIEW chosen AS SELECT * FROM query(CASE WHEN random() < 0.5 THEN 'SELECT 1' ELSE 'SELECT * FROM enable_logging()' END)",
+        ])
+        let manager = try await db.connect()
+        for _ in 0..<20 {
+            await #expect(throws: CheDuckDBMCP.DatabaseError.self) { _ = try await manager.query(sql) }
+        }
+        #expect(try await manager.scalar("SELECT value FROM duckdb_settings() WHERE name = 'enable_logging'") != "true")
+    }
+
+    // spectra-scenario: read-only-queries / One statement that changes something / an apostrophe with a combining character
+    /// Swift sees an apostrophe with a combining character as one character that is not an apostrophe; DuckDB sees the
+    /// apostrophe. `~` stands for such a pair.
+    @Test(arguments: ["\u{0600}'", "'\u{0301}", "'\u{200D}", "'\u{FE0F}"])
+    func `An apostrophe with a combining character does not end the text early`(pair: String) async throws {
+        let db = try await TemporaryDatabase()
+        let manager = try await db.connect()
+        for text in ["~)::VARCHAR; COPY t TO $$@/leak.csv$$; --", "SELECT ~)::VARCHAR; COPY t TO $$@/leak.csv$$; --", "~; COPY t TO $$@/leak.csv$$; --"] {
+            let sql = text.replacingOccurrences(of: "~", with: pair).replacingOccurrences(of: "@", with: db.folder.path)
+            await #expect(throws: CheDuckDBMCP.DatabaseError.self) { _ = try await manager.query(sql) }
+            _ = try? await manager.listTables(schema: sql)
+            _ = try? await manager.describeTable(sql)
+        }
+        #expect(try db.listing() == ["rows.csv", "test.duckdb"])
+        #expect(try await manager.rowsInT() == "3")
+        #expect(try await manager.scalar("SELECT 'e\u{0301} ''\u{0301}'") == "e\u{0301} '\u{0301}")
     }
 
     @Test func `The refusal names the table function`() async throws {
         let error = try await expectRefused("SELECT * FROM logs", setup: ["CREATE VIEW logs AS SELECT * FROM enable_logging()"])
         #expect("\(try #require(error))".contains("enable_logging"))
-    }
-
-    /// `explain_output` changes which plans DuckDB prints. The check must not depend on it.
-    @Test(arguments: ["all", "optimized_only", "physical_only"])
-    func `The setting explain_output does not switch the check off`(value: String) async throws {
-        let db = try await TemporaryDatabase()
-        let manager = try await db.connect()
-        _ = try await manager.execute("SET explain_output = '\(value)'")
-        await #expect(throws: CheDuckDBMCP.DatabaseError.self) {
-            _ = try await manager.query("SELECT * FROM enable_logging()")
-        }
-        #expect(try await manager.rowsInT() == "3")
-        #expect(try await manager.scalar("SELECT value FROM duckdb_settings() WHERE name = 'enable_logging'") != "true")
     }
 
     // spectra-scenario: read-only-queries / One statement that changes something / EXPLAIN ANALYZE of a statement that writes
@@ -150,13 +180,13 @@ struct RefusedStatementTests {
     /// Texts for which it does not matter whether they are refused, as long as nothing changes: the function does not run,
     /// the two readings of a nested comment differ, or a file is only opened.
     @Test(arguments: [
-        "WITH w AS (SELECT * FROM enable_logging()) SELECT * FROM t", "DESCRIBE SELECT * FROM enable_logging()",
+        "DESCRIBE SELECT * FROM enable_logging()", "SELECT 1\0; COPY t TO '@/leak.csv'",
         "/* /* */ EXPLAIN SELECT 1 -- */ EXPLAIN ANALYZE COPY t TO '@/leak.csv'",
         "/* /* */ PRAGMA version -- */ COPY t TO '@/leak.csv'",
         "SELECT * FROM read_duckdb('@/missing.duckdb')", "SELECT * FROM '@/missing.duckdb'",
         "SELECT * FROM copy_database('test', 'memory')", "SELECT * FROM import_database('@')",
         "PRAGMA table_info('t'); DROP TABLE t", "PRAGMA table_info('t') FROM enable_logging()) --)",
-        "WITH w AS (INSERT INTO t VALUES (4, 'w') RETURNING a) SELECT * FROM w; DROP TABLE t", "SELECT setseed(0.5)", "SELECT write_log('x')",
+        "WITH w AS (INSERT INTO t VALUES (4, 'w') RETURNING a) SELECT * FROM w; DROP TABLE t", "SELECT setseed(0.5)",
     ])
     func `Nothing changes`(sql: String) async throws {
         let db = try await TemporaryDatabase()
@@ -182,19 +212,19 @@ struct RefusedStatementTests {
         #expect(try await manager.rowsInT() == "3")
     }
 
-    /// The table functions of the pinned engine that were looked at for side effects. When an upgrade of duckdb-swift
+    /// The table functions and volatile functions of the pinned engine that were looked at for side effects. When an upgrade of duckdb-swift
     /// makes this fail, read what the new functions do, add the ones that change something to
     /// `ReadOnlyGuard.functionsWithSideEffects`, and update the file.
-    @Test func `Every table function of the engine was reviewed`() throws {
+    @Test func `Every function of the engine that could have side effects was reviewed`() throws {
         let connection = try Database(store: .inMemory).connect()
         let result = try connection.query("""
             SELECT DISTINCT function_name FROM duckdb_functions()
-            WHERE function_type IN ('table', 'pragma') AND internal ORDER BY function_name
+            WHERE (function_type IN ('table', 'pragma') OR stability = 'VOLATILE') AND internal ORDER BY function_name
             """)
         let names = result[0].cast(to: String.self).compactMap { $0 }
-        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("reviewed-table-functions.txt")
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("reviewed-functions.txt")
         let reviewed = try String(contentsOf: url, encoding: .utf8).split(separator: "\n").map(String.init)
         #expect(Set(names).subtracting(reviewed).sorted() == [])
-        #expect(ReadOnlyGuard.functionsWithSideEffects.subtracting(names.map { $0.uppercased() }).sorted() == [])
+        #expect(ReadOnlyGuard.functionsWithSideEffects.subtracting(names).sorted() == [])
     }
 }

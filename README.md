@@ -173,10 +173,10 @@ id,name
 
 ## Security Considerations
 
-1. **Query tools only read**: `db_query` and `db_describe` run one statement, and only if it reads, whether or not the database was opened read-only. DuckDB's parser, a read-only transaction and DuckDB's plan of the statement decide that, not a search in the text.
+1. **Query tools only read**: `db_query` and `db_describe` run one statement, and only if it reads, whether or not the database was opened read-only. DuckDB's parser says what the text is and which functions, views and macros it names, and the statement runs in a read-only transaction. A search in the text decides nothing.
    - Allowed: `SELECT`, `WITH`, `FROM`, `VALUES`, `SHOW`, `DESCRIBE`, `SUMMARIZE`, `PIVOT` with an `IN` list, `EXPLAIN` of one of these, and the PRAGMAs `collations`, `database_list`, `database_size`, `metadata_info`, `platform`, `show`, `show_databases`, `show_tables`, `show_tables_expanded`, `table_info`, `user_agent` and `version`. Reading CSV, Parquet and other files works.
-   - Refused: several statements in one call, and everything that changes data, settings, attached databases, extensions or files, such as `COPY … TO`, `EXPORT`, `ATTACH`, `SET`, `nextval` or `enable_logging()`. Use `db_execute` for those.
-   - While a transaction opened with `db_execute` has not ended, `db_query` reads inside it. If the database has sequences, it asks for `COMMIT` or `ROLLBACK` first.
+   - Refused: several statements in one call, and everything that changes data, settings, attached databases, extensions or files, such as `COPY … TO`, `EXPORT`, `ATTACH`, `SET`, `nextval` or `enable_logging()`, also through a view or a macro. `query('…')` is refused as well, because it puts a statement together while it runs; write the statement itself. Use `db_execute` for everything else.
+   - While a transaction opened with `db_execute` has not ended, `db_query` reads inside it.
 2. **Row limit**: `db_query` returns at most `limit` rows (default 1000), also when the statement has a `LIMIT` of its own
 3. **Read-only mode**: with `read_only: true`, DuckDB opens the file read-only and `db_execute` is refused. The file must exist. An in-memory database has no such mode; there, `read_only: true` only makes `db_execute` be refused.
 4. **Local files only**: `db_connect` opens local files, no remote connections
