@@ -30,7 +30,8 @@ struct ReadStatementTests {
         ("PIVOT t ON b IN ('x', 'y') USING sum(a)", 1),
         ("EXPLAIN SELECT * FROM t", 1), ("EXPLAIN ANALYZE SELECT * FROM t", 1), ("explain (format json) FROM t;", 1),
         ("EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM t", 1), ("-- why\nEXPLAIN /* and */ SELECT * FROM t", 1),
-        ("EXPLAIN ANALYSE SELECT * FROM t", 1), ("EXPLAIN (ANALYSE, FORMAT 'json') SELECT * FROM t", 1), ("EXPLAIN (SELECT * FROM t)", 1), ("EXPLAIN (SELECT 1) UNION (SELECT 2)", 1),
+        ("EXPLAIN ANALYSE SELECT * FROM t", 1), ("EXPLAIN (ANALYSE, FORMAT 'json') SELECT * FROM t", 1), ("EXPLAIN (SELECT * FROM t)", 1), ("EXPLAIN /* c */ ANALYZE -- c\nSELECT 1", 1), ("EXPLAIN (/* c */ ANALYZE, FORMAT /* c */ json) SELECT 1", 1),
+        ("/* a /* b */ c */ EXPLAIN /* a /* b */ */ SELECT 1", 1), ("/* a /* b */ c */ PRAGMA version", 1), ("PRAGMA -- c\ntable_info(main.\"t\")", 2), ("EXPLAIN (SELECT 1) UNION (SELECT 2)", 1),
         ("PRAGMA table_info('t')", 2), ("PRAGMA table_info(t);", 2), ("PRAGMA table_info('t'); -- (why)", 2), ("PRAGMA /* c */ version /* c */", 1), ("PRAGMA show_tables", 1), ("PRAGMA database_size", 1),
         ("PRAGMA version", 1), ("PRAGMA database_list", 1), ("PRAGMA show('t')", 2),
         ("PRAGMA show_databases", 1), ("PRAGMA show_tables_expanded", 1), ("PRAGMA platform", 1), ("PRAGMA user_agent", 1),
@@ -73,6 +74,8 @@ struct ReadStatementTests {
             }
             #expect(reason.contains(words))
         }
+        let error = await #expect(throws: DatabaseError.self) { _ = try await manager.query("SELECT nothing") }
+        #expect("\(try #require(error))".contains("LINE 1: SELECT nothing"))
         #expect(try await manager.rowsInT() == "3")
         #expect(try await manager.execute("INSERT INTO t VALUES (4, 'w')") >= 0)
     }
@@ -104,6 +107,41 @@ struct ReadStatementTests {
             #expect(try await manager.query(sql).rowCount >= 1)
         }
         #expect(try await manager.describeTable("\"query log\"").map(\.name) == ["query", "nextval"])
+    }
+
+    // spectra-scenario: read-only-queries / Statements that read / names that something refused has too
+    @Test func `Something refused does not stand in the way of others with its name`() async throws {
+        let db = try await TemporaryDatabase(extraSetup: [
+            "CREATE SEQUENCE s", "CREATE SCHEMA arch", "CREATE VIEW arch.t AS SELECT nextval('s') AS n", "CREATE VIEW ids AS SELECT nextval('s') AS n",
+            "CREATE TABLE arch.ids AS SELECT 7 AS n", "CREATE MACRO total(x) AS x + 1", "CREATE MACRO arch.total(x) AS x + nextval('s')",
+            "CREATE TABLE marks AS SELECT 1 AS store_rejects, 2 AS rejects_table",
+        ])
+        let manager = try await db.connect()
+        let queries = [
+            "SELECT a FROM t", "SELECT a FROM main.t", "SELECT a FROM test.main.t", "SUMMARIZE t", "SELECT n FROM arch.ids", "SELECT total(1)", "SELECT main.total(1)",
+            "WITH ids AS (SELECT 1 AS n) SELECT * FROM ids", "WITH ids AS MATERIALIZED (SELECT 1 AS n), x AS (FROM ids) SELECT * FROM x, (FROM ids)",
+            "WITH RECURSIVE ids AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM ids WHERE n < 3) FROM ids", "FROM query_table('main.t')",
+            "SELECT store_rejects, rejects_table AS rejects_scan FROM marks",
+        ]
+        for sql in queries { #expect(try await manager.query(sql).rowCount >= 1) }
+        #expect(try await manager.describeQuery("SELECT a FROM t").map(\.name) == ["a"])
+        _ = try await manager.execute("BEGIN")
+        for sql in queries { #expect(try await manager.query(sql).rowCount >= 1) }
+    }
+
+    @Test func `A refused view is described wherever DuckDB finds it`() async throws {
+        let db = try await TemporaryDatabase(extraSetup: [
+            "CREATE SEQUENCE s", "CREATE SCHEMA o", "CREATE SCHEMA p", "CREATE VIEW numbered AS SELECT nextval('s') AS n",
+            "CREATE VIEW o.numbered AS SELECT nextval('s') AS in_o", "CREATE VIEW p.other AS SELECT nextval('s') AS in_p",
+        ])
+        let manager = try await db.connect()
+        #expect(try await manager.describeTable("numbered").map(\.name) == ["n"])
+        _ = try await manager.execute("USE p")
+        #expect(try await manager.describeTable("numbered").map(\.name) == ["n"])
+        _ = try await manager.execute("SET search_path = 'o,p'")
+        #expect(try await manager.describeTable("numbered").map(\.name) == ["in_o"])
+        #expect(try await manager.describeTable("other").map(\.name) == ["in_p"])
+        await #expect(throws: DatabaseError.self) { _ = try await manager.query("FROM other") }
     }
 
     @Test func `Temporary tables and settings of the session are visible`() async throws {

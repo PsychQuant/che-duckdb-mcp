@@ -15,6 +15,14 @@ public actor DatabaseManager {
     /// Read-only mode flag
     private var isReadOnly: Bool = false
 
+    /// The tables and views of the user. `information_schema.tables` has the same rows, but it reads `duckdb_views` by a
+    /// name that something of the user can have too.
+    private static let tablesAndViews = """
+        (SELECT schema_name AS table_schema, table_name, CASE WHEN temporary THEN 'LOCAL TEMPORARY' ELSE 'BASE TABLE' END AS table_type
+            FROM system.main.duckdb_tables()
+         UNION ALL SELECT schema_name, view_name, 'VIEW' FROM system.main.duckdb_views() WHERE NOT internal)
+        """
+
     // MARK: - Public Interface
 
     public init() {}
@@ -212,7 +220,7 @@ public actor DatabaseManager {
 
         var sql = """
             SELECT table_schema, table_name, table_type
-            FROM information_schema.tables
+            FROM \(Self.tablesAndViews)
             WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
             """
 
@@ -274,10 +282,10 @@ public actor DatabaseManager {
     /// - Returns: Column information for the result
     public func describeQuery(_ query: String) async throws -> [ColumnInfo] {
         do {
-            return try describe("DESCRIBE (\n\(ReadOnlyGuard.withoutTerminator(query))\n)")
+            return try describe("DESCRIBE (\n\(StatementText.withoutTerminator(query))\n)")
         } catch let error as DatabaseError {
             // A comment after the semicolon does not fit into the parentheses. Without them a name is a table, not a query.
-            guard try read({ (try? $0.isOneQuery(query)) == true }), let columns = try? describe("DESCRIBE \(query)") else { throw error }
+            guard (try? QueryParser.isOneQuery(query)) == true, let columns = try? describe("DESCRIBE \(query)") else { throw error }
             return columns
         }
     }
@@ -314,7 +322,7 @@ public actor DatabaseManager {
 
             // Get table count
             let tableCountResult = try conn.query("""
-                SELECT COUNT(*) FROM information_schema.tables
+                SELECT system.main.count_star() FROM \(Self.tablesAndViews)
                 WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
                 """)
             tableCount = tableCountResult[DBInt(0)].cast(to: Int64.self)[DBInt(0)] ?? 0

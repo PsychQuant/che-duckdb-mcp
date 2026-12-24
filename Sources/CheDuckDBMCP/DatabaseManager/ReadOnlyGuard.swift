@@ -3,7 +3,7 @@ import Foundation
 
 /// Runs statements for the tools that only read (`db_query`, `db_describe`).
 ///
-/// The decision comes from what DuckDB's parser finds in the text, never from a search in the text:
+/// The decision comes from what DuckDB's parser finds in the text:
 /// 1. The text has to be one query. The parser says so before anything else happens with it: preparing an
 ///    `EXPORT DATABASE` already creates the folder.
 /// 2. The query must not lead to a function with side effects; see `SideEffects`.
@@ -61,64 +61,34 @@ struct ReadOnlyGuard {
         if let query = try Self.queryForPragma(sql) {
             return try read(query, maxRows: maxRows)
         }
-        guard try isOneQuery(sql) else {
-            return try execute(checkedExplain(sql))
+        guard try QueryParser.isOneQuery(sql) else {
+            return try prepare(checkedExplain(sql)).execute()
         }
         if let maxRows {
             // Safe only because the text is known to be one query: parentheses cannot turn it into something else.
             // It does not fit into them when a comment follows its semicolon.
-            let limited = "SELECT * FROM (\(Self.withoutTerminator(sql))\n) LIMIT \(maxRows)"
-            if (try? isOneQuery(limited)) == true {
+            let limited = "SELECT * FROM (\(StatementText.withoutTerminator(sql))\n) LIMIT \(maxRows)"
+            if (try? QueryParser.isOneQuery(limited)) == true {
                 try sideEffects.check(limited)
-                return try execute(limited)
+                // When DuckDB refuses it, the statement itself is tried, so that an error shows the text of the user.
+                if let statement = try? prepare(limited) { return try statement.execute() }
             }
         }
         try sideEffects.check(sql)
-        return try execute(sql)
-    }
-
-    /// The name, type and nullability of the columns of a table or view as the catalog has them, without planning a view;
-    /// empty when `table` is not the name of one.
-    func columnsInCatalog(of table: String) throws -> [[String?]] {
-        guard (try? isOneQuery("TABLE \(table)")) == true, let name = try SideEffects.parser.get().textRows("""
-            SELECT part->>'table_name', part->>'schema_name', part->>'catalog_name'
-            FROM (SELECT json_extract(json_serialize_sql($1::VARCHAR), '$.statements[0].node.from_table') AS part)
-            WHERE part->>'type' = 'BASE_TABLE'
-            """, text: "TABLE \(table)").first?.map({ SideEffects.folded($0 ?? "") })
-        else { return [] }
-        let columns = try connection.textRows("""
-            SELECT database_name, schema_name, table_name, column_name, data_type, CASE WHEN is_nullable THEN 'YES' ELSE 'NO' END,
-                system.main.current_database()::VARCHAR, system.main.current_schema()::VARCHAR
-            FROM system.main.duckdb_columns() ORDER BY table_oid, column_index
-            """)
-        /// The columns of the table with this name in a schema.
-        func find(_ database: String?, _ schema: String?) -> [[String?]] {
-            columns.filter { row in
-                let place = row.map { SideEffects.folded($0 ?? "") }
-                return place[2] == name[0] && place[0] == (database ?? place[6]) && place[1] == (schema ?? place[7])
-            }.map { Array($0[3...5]) }
-        }
-        let schema = name[1], catalog = name[2]
-        let places: [(String?, String?)] = if !catalog.isEmpty { [(catalog, schema)] }
-            else if !schema.isEmpty { [("temp", schema), (nil, schema), (schema, "main")] }
-            else { [("temp", "main"), (nil, nil)] }
-        return places.lazy.map(find).first { !$0.isEmpty } ?? []
+        return try prepare(sql).execute()
     }
 
     /// Prepared, not passed to `query`, which would run a second statement.
-    private func execute(_ sql: String) throws -> ResultSet {
-        try PreparedStatement(connection: connection, query: sql).execute()
+    private func prepare(_ sql: String) throws -> PreparedStatement {
+        try PreparedStatement(connection: connection, query: sql)
     }
 
     /// `EXPLAIN ANALYZE` runs what it explains. So the explained text is checked on its own, and the statement that runs
     /// is put together from the parts that were checked.
     private func checkedExplain(_ sql: String) throws -> String {
-        guard let match = Self.withoutLeadingComments(sql).wholeMatch(of: Self.explain) else { throw Self.notAQuery }
-        let explained = Self.withoutLeadingComments(String(match.explained))
-        guard try isOneQuery(explained) else { throw Self.notAQuery }
-        try sideEffects.check(explained)
-        let options = match.options.map { " \($0)" } ?? ""
-        return "EXPLAIN\(match.analyze == nil ? "" : " ANALYZE")\(options) \(explained)"
+        guard let parts = StatementText.explain(sql), try QueryParser.isOneQuery(parts.explained) else { throw Self.notAQuery }
+        try sideEffects.check(parts.explained)
+        return "EXPLAIN \(parts.isAnalyze ? "ANALYZE" : "") \(parts.options) \(parts.explained)"
     }
 
     private static let notAQuery = DatabaseError.queryNotAllowed("""
@@ -126,60 +96,32 @@ struct ReadOnlyGuard {
         PIVOT with an IN list, EXPLAIN of one of these, or a PRAGMA that only reports. Use db_execute for everything else.
         """)
 
-    // MARK: - What DuckDB's parser says about a text
-
-    /// Whether the text is exactly one query. Nothing but the parser sees the text. Throws the parser's message when the
-    /// text is not SQL.
-    func isOneQuery(_ sql: String) throws -> Bool {
-        // DuckDB reads a statement only up to this character.
-        guard !sql.utf8.contains(0) else { throw DatabaseError.queryFailed("The text contains a NUL character") }
-        // The parser writes queries as JSON and refuses every other type of statement, and a query that changes data in a
-        // common table expression.
-        let answer = try SideEffects.parser.get().textRows("""
-            SELECT json_array_length(answer, '$.statements')::VARCHAR,
-                   json_extract_string(answer, '$.error_type'), json_extract_string(answer, '$.error_message')
-            FROM (SELECT json_serialize_sql($1::VARCHAR) AS answer)
-            """, text: sql)[0]
-        if let type = answer[1], ["parser", "syntax"].contains(type) {
-            throw DatabaseError.queryFailed("Parser Error: \(answer[2] ?? "")")
-        }
-        if answer[0] == "0" { throw DatabaseError.queryFailed("No statement in the text") }
-        return answer[0] == "1"
-    }
-
-    // MARK: - Text
-
-    // DuckDB's parser does not take EXPLAIN and PRAGMA apart for us. What these patterns find is checked above like any
-    // other text; a form they do not know is refused.
-
-    /// The options are words and quoted words only: a comment or another quotation mark could end somewhere else for DuckDB.
-    private static let explain = #/(?is)explain\b\s*(?<analyze>analy[sz]e\b)?\s*(?<options>\(\s*(?:analy[sz]e|format)\b(?:[a-z0-9_, \t\r\n]|'[a-z0-9_]+'|"[a-z0-9_]+")*\))?(?<explained>.*)/#
-    private static let pragma = #/(?is)pragma(?:\s|--[^\n]*\n|/\*.*?\*/)+(?<name>\w+)\s*(?:\((?<argument>.*)\))?(?:[\s;]|--[^\n]*(?:\n|$)|/\*.*?\*/)*/#
-
     /// The query a reporting `PRAGMA` stands for, or nil when the text is not a `PRAGMA`.
     private static func queryForPragma(_ sql: String) throws -> String? {
-        let text = withoutLeadingComments(sql)
-        guard text.prefixMatch(of: #/(?i)pragma\b/#) != nil else { return nil }
-        guard let match = text.wholeMatch(of: pragma), let query = reportingPragmas[match.name.lowercased()] else {
+        guard let pragma = StatementText.pragma(sql) else { return nil }
+        guard let query = pragma.name.flatMap({ reportingPragmas[$0] }) else {
             throw DatabaseError.queryNotAllowed("""
                 Only these PRAGMAs are allowed: \(reportingPragmas.keys.sorted().joined(separator: ", ")). \
                 Use db_execute for everything else.
                 """)
         }
-        let argument = match.argument.map(String.init) ?? ""
-        let isBareName = argument.wholeMatch(of: #/\s*[A-Za-z_][\w.]*\s*/#) != nil
-        return query.replacingOccurrences(
-            of: "%@", with: isBareName ? "'\(argument.trimmingCharacters(in: .whitespacesAndNewlines))'" : argument,
-            options: .literal)
+        return query.replacingOccurrences(of: "%@", with: pragma.argument, options: .literal)
     }
 
-    private static func withoutLeadingComments(_ sql: String) -> String {
-        String(sql.trimmingPrefix(#/(?s)(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/)*/#))
-    }
+    // MARK: - Looking up without planning
 
-    /// The text without the semicolons at its end, so that it can stand in parentheses.
-    static func withoutTerminator(_ sql: String) -> String {
-        let end: Set<Unicode.Scalar> = [";", " ", "\t", "\n", "\r", "\u{0B}", "\u{0C}"]
-        return String(String.UnicodeScalarView(sql.unicodeScalars.reversed().drop(while: end.contains).reversed()))
+    /// The name, type and nullability of the columns of a table or view as the catalog has them, without planning a view;
+    /// empty when `table` is not the name of one.
+    func columnsInCatalog(of table: String) throws -> [[String?]] {
+        guard (try? QueryParser.isOneQuery("TABLE \(table)")) == true, let query = try QueryParser.parse(["TABLE \(table)"])[0],
+            query.tables.count == 1, let name = query.tables.first else { return [] }
+        let searchPath = try SearchPath(of: connection)
+        let rows = try connection.textRows("""
+            SELECT database_name, schema_name, table_name, column_name, data_type, CASE WHEN is_nullable THEN 'YES' ELSE 'NO' END
+            FROM system.main.duckdb_columns() ORDER BY column_index
+            """)
+        let tables = Dictionary(grouping: rows.filter { QueryParser.folded($0[2] ?? "") == name.name }) { Place(database: $0[0], schema: $0[1]) }
+        let place = tables.keys.filter { searchPath.canReach($0, by: name) }.min { searchPath.rank($0) < searchPath.rank($1) }
+        return place.flatMap { tables[$0] }?.map { Array($0[3...5]) } ?? []
     }
 }

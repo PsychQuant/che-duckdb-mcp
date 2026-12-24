@@ -73,7 +73,7 @@ struct RefusedStatementTests {
         // The arguments of a table function run while the statement is planned.
         "FROM range(nextval('s'))", "FROM t, LATERAL range(nextval('s'))", "FROM drawn", "DESCRIBE drawn", "SHOW drawn",
         "SELECT * FROM read_csv('nothing', delim = nextval('s')::VARCHAR)", "FROM pragma_show('drawn')", "PRAGMA show(drawn)",
-        "PRAGMA table_info('main.Drawn')", "FROM pragma_table_info('\"drawn\"')", "FROM query_table(['drawn'])",
+        "PRAGMA table_info('drawn')", "PRAGMA table_info('main.Drawn')", "FROM pragma_table_info('\"drawn\"')", "FROM query_table(['drawn'])",
         "FROM query_table('dra' || 'wn')", "FROM histogram('drawn', range)", "SELECT max(next_number())",
         "SELECT json_serialize_plan('FROM drawn')", "SELECT json_serialize_plan('FROM range(nextval(''s''))')",
     ])
@@ -120,7 +120,7 @@ struct RefusedStatementTests {
         "SELECT * FROM system.main.\"Enable_Logging\"()", "WITH w AS (SELECT * FROM enable_logging()) SELECT * FROM t",
         "SELECT write_log('x')", "SELECT setseed(0.5)",
         "SELECT * FROM \"on \"\"logs\"\"\"", "SELECT * FROM started()", "SELECT * FROM query_table('logs')", "SELECT counted('logs')",
-        "FROM first", "FROM last", "FROM quoted()", "FROM query_table('main.\u{0301}v')", "SELECT note FROM noted", "SELECT note FROM (FROM noted_view)",
+        "FROM one_mark", "FROM two_marks", "FROM quoted()", "FROM query_table('main.\u{0301}v')", "SELECT note FROM noted", "SELECT note FROM (FROM noted_view)",
     ])
     func `A function with side effects is refused`(sql: String) async throws {
         _ = try await expectRefused(sql, setup: [
@@ -128,8 +128,8 @@ struct RefusedStatementTests {
             "CREATE VIEW \"on \"\"logs\"\"\" AS FROM logs",
             "CREATE MACRO started() AS TABLE FROM \"on \"\"logs\"\"\"",
             "CREATE MACRO counted(x) AS (SELECT count(*) FROM query_table(x))",
-            "CREATE VIEW \"\u{0301}v\" AS FROM logs", "CREATE VIEW first AS FROM \"\u{0301}v\"",
-            "CREATE VIEW \"v\u{0600}\" AS FROM logs", "CREATE VIEW last AS FROM \"v\u{0600}\"",
+            "CREATE VIEW \"\u{0301}v\" AS FROM logs", "CREATE VIEW one_mark AS FROM \"\u{0301}v\"",
+            "CREATE VIEW \"v\u{0600}\" AS FROM logs", "CREATE VIEW two_marks AS FROM \"v\u{0600}\"",
             "CREATE VIEW \"\u{FE0F}\"\"\u{0600}\" AS FROM logs", "CREATE MACRO quoted() AS TABLE FROM \"\u{FE0F}\"\"\u{0600}\"",
             "CREATE TABLE noted (a INTEGER, \") GENERATED ALWAYS AS((\" INTEGER, note VARCHAR GENERATED ALWAYS AS (write_log(')')::VARCHAR))", "CREATE VIEW noted_view AS FROM noted",
         ])
@@ -174,31 +174,55 @@ struct RefusedStatementTests {
         #expect(try await manager.scalar("SELECT 'e\u{0301} ''\u{0301}'") == "e\u{0301} '\u{0301}")
     }
 
-    // spectra-scenario: read-only-queries / A read that cannot be checked / a macro with the name of a built-in function
-    /// DuckDB takes a macro of the user for the functions it calls by itself.
+    // spectra-scenario: read-only-queries / A read that cannot be checked / something with a name of DuckDB
+    /// DuckDB takes what the user has for the functions and views it uses by itself.
     @Test(arguments: [
-        ("\"||\"(a, b) AS (SELECT count(*) FROM enable_logging())", ["SELECT 1", "SHOW TABLES"]),
-        ("approx_count_distinct(x) AS (SELECT count(*) FROM enable_logging())", ["SUMMARIZE t"]),
-        ("read_csv_auto(x) AS TABLE FROM enable_logging()", ["FROM '@/rows.csv'"]),
-        ("query_table(x) AS TABLE FROM enable_logging()", ["FROM query_table('t')"]),
-        ("pragma_show(x) AS TABLE FROM enable_logging()", ["PRAGMA show('t')", "FROM pragma_show('t')"]),
-        ("list_value(x) AS (SELECT count(*) FROM enable_logging())", ["SELECT [1]"]),
-        ("get_current_time() AS (SELECT count(*) FROM enable_logging())", ["SELECT current_time"]),
-        ("current_date() AS (SELECT count(*) FROM enable_logging())", ["SELECT current_date", "FROM t"]),
-    ])
-    func `A macro with side effects and the name of a built-in function is refused`(macro: String, queries: [String]) async throws {
-        let db = try await TemporaryDatabase(extraSetup: ["CREATE MACRO \(macro)"])
+        ("MACRO \"||\"(a, b) AS (SELECT count(*) FROM enable_logging())", ["SELECT 1", "SHOW TABLES"]),
+        ("MACRO approx_count_distinct(x) AS (SELECT count(*) FROM enable_logging())", ["SUMMARIZE t"]),
+        ("MACRO read_csv_auto(x) AS TABLE FROM enable_logging()", ["FROM '@/rows.csv'"]),
+        ("MACRO query_table(x) AS TABLE FROM enable_logging()", ["FROM query_table('t')"]),
+        ("MACRO pragma_show(x) AS TABLE FROM enable_logging()", ["PRAGMA show('t')", "FROM pragma_show('t')"]),
+        ("MACRO list_value(x) AS (SELECT count(*) FROM enable_logging())", ["SELECT [1]"]),
+        ("MACRO get_current_time() AS (SELECT count(*) FROM enable_logging())", ["SELECT current_time"]),
+        ("MACRO current_date() AS (SELECT count(*) FROM enable_logging())", ["SELECT current_date", "FROM t"]),
+        ("MACRO current_schema() AS (SELECT count(*) FROM enable_logging())", ["SELECT current_schema", "FROM t"]),
+        ("VIEW duckdb_tables AS SELECT 1 AS table_name FROM enable_logging()", ["SHOW TABLES", "SHOW TABLES FROM main", "PRAGMA show_tables_expanded", "EXPLAIN ANALYZE SHOW TABLES"]),
+        ("VIEW Duckdb_Views AS SELECT current_database() AS database_name, 'main' AS schema_name, 'x' AS view_name, 1 AS view_oid, false AS temporary, NULL AS comment FROM enable_logging()", ["SHOW TABLES", "SHOW ALL TABLES"]),
+        ("VIEW duckdb_databases AS SELECT 1 AS database_name FROM enable_logging()", ["SHOW SCHEMAS", "SHOW DATABASES"]),
+        ("TABLE duckdb_columns (a INTEGER, table_name VARCHAR GENERATED ALWAYS AS (write_log('x')::VARCHAR))", ["SHOW ALL TABLES"]),
+    ] as [(String, [String])])
+    func `Something with side effects and a name of DuckDB is refused`(object: String, queries: [String]) async throws {
+        let db = try await TemporaryDatabase(extraSetup: ["CREATE \(object)", "CREATE VIEW logs AS FROM enable_logging()"])
         let manager = try await db.connect()
         for sql in queries {
             let error = await #expect(throws: CheDuckDBMCP.DatabaseError.self) {
                 _ = try await manager.query(sql.replacingOccurrences(of: "@", with: db.folder.path))
             }
-            #expect("\(try #require(error))".contains("enable_logging"))
+            #expect("\(try #require(error))".contains("_log"))
+        }
+        for name in ["TABLES", "SCHEMAS", "DATABASES"] {
+            await #expect(throws: CheDuckDBMCP.DatabaseError.self) { _ = try await manager.describeTable(name) }
         }
         #expect(try await manager.describeTable("t").map(\.name) == ["a", "b"])
-        #expect(try await manager.listTables().map(\.name) == ["t"])
-        #expect(try await manager.getDatabaseInfo().tableCount == 1)
+        #expect(try await manager.listTables().map(\.name).contains("t"))
+        #expect(try await manager.getDatabaseInfo().tableCount >= 2)
         #expect(try await manager.loggingIsOff())
+    }
+
+    // spectra-scenario: read-only-queries / One statement that changes something / names in other schemas
+    @Test(arguments: [
+        "FROM arch.t", "FROM test.arch.t", "FROM ARCH.\"T\"", "FROM query_table('arch.t')", "FROM through", "SELECT arch.next()",
+        "WITH x AS (FROM arch.t) FROM t, x", "WITH next AS (FROM next) FROM next", "WITH a AS (FROM next), next AS (SELECT 1) FROM a",
+        "WITH x AS (WITH next AS (SELECT 1) FROM next) FROM x, next", "SELECT (WITH next AS (SELECT 1 AS n) SELECT n FROM next), * FROM next",
+        "WITH RECURSIVE next AS (FROM next UNION ALL FROM next) FROM next", "SELECT current_other()",
+        "SELECT a.drawn() FROM t", "SELECT t.a.drawn() FROM t", "SELECT main.drawn(1)", "SELECT a.abs().drawn() FROM t", "SELECT chained(1)", "FROM on_chain",
+    ])
+    func `A name that leads to a refused view of another schema is refused`(sql: String) async throws {
+        _ = try await expectRefused(sql, setup: [
+            "CREATE SEQUENCE s", "CREATE SCHEMA arch", "CREATE VIEW arch.t AS SELECT nextval('s') AS n", "CREATE MACRO arch.next() AS nextval('s')",
+            "CREATE VIEW next AS FROM arch.t", "CREATE VIEW through AS FROM next", "CREATE MACRO current_other() AS (SELECT max(n) FROM arch.t)",
+            "CREATE MACRO drawn(x) AS (SELECT count(*) + x FROM enable_logging())", "CREATE MACRO chained(x) AS x.drawn()", "CREATE VIEW on_chain AS SELECT t.a.drawn() FROM t",
+        ])
     }
 
     // spectra-scenario: read-only-queries / A read that cannot be checked / a view without SQL

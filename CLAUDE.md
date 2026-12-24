@@ -41,6 +41,8 @@ Sources/CheDuckDBMCP/
 │   ├── DatabaseManager.swift   # DuckDB 連線、查詢、DDL/DML
 │   ├── ReadOnlyGuard.swift     # db_query、db_describe 的唯讀檢查
 │   ├── SideEffects.swift       # 查詢用到的名稱裡有沒有副作用
+│   ├── QueryParser.swift       # 以 DuckDB 的 parser 取出查詢裡的名稱
+│   ├── StatementText.swift     # 讀 EXPLAIN 與 PRAGMA 的開頭
 │   └── ResultFormatter.swift   # JSON/Markdown/CSV 輸出
 └── DocsManager/
     ├── DocsManager.swift       # 文檔下載、快取管理
