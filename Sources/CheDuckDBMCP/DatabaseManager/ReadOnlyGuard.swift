@@ -36,13 +36,28 @@ struct ReadOnlyGuard {
 
     /// Runs `body` in a read-only transaction, or in the transaction the user has open.
     static func run<Result>(on connection: Connection, _ body: (ReadOnlyGuard) throws -> Result) throws -> Result {
-        let inUserTransaction = try userTransactionIsOpen(on: connection)
-        if !inUserTransaction { try connection.execute("BEGIN TRANSACTION READ ONLY") }
-        // Never committed: DuckDB lets a read-only transaction create temporary macros and tables, as `SideEffects` does and
-        // `read_csv` for rejected lines.
-        defer { if !inUserTransaction { try? connection.execute("ROLLBACK") } }
-        let sideEffects = try SideEffects(connection: connection, inUserTransaction: inUserTransaction)
-        return try sideEffects.block { try body(ReadOnlyGuard(connection: connection, sideEffects: sideEffects)) }
+        func runInTransaction(ofUser: Bool) throws -> Result {
+            let sideEffects = try SideEffects(connection: connection, inUserTransaction: ofUser)
+            return try sideEffects.block { try body(ReadOnlyGuard(connection: connection, sideEffects: sideEffects)) }
+        }
+        guard try userTransactionIsOpen(on: connection) else {
+            try connection.execute("BEGIN TRANSACTION READ ONLY")
+            // Never committed: DuckDB lets a read-only transaction create temporary macros and tables, as `SideEffects`
+            // does and `read_csv` for rejected lines.
+            defer { try? connection.execute("ROLLBACK") }
+            return try runInTransaction(ofUser: false)
+        }
+        let tables = try TemporaryTables(on: connection)
+        let result: Result
+        do {
+            result = try runInTransaction(ofUser: true)
+        } catch {
+            // Fails when the error ended the transaction, and then there is nothing to take out.
+            try? tables.restore()
+            throw error
+        }
+        try tables.restore()
+        return result
     }
 
     /// Outside a transaction every statement gets a transaction, and an id, of its own. `BEGIN` cannot be used to find
@@ -55,45 +70,52 @@ struct ReadOnlyGuard {
     // MARK: - Checking
 
     /// Runs one statement that only reads and returns at most `maxRows` rows if DuckDB can apply that limit to it.
-    /// - Parameter lineOffset: How many lines the caller has put before the text of the user.
-    func read(_ sql: String, maxRows: Int? = nil, lineOffset: Int = 0) throws -> ResultSet {
+    /// - Parameter lineOffset: How many lines the caller has put before the text of the user, or nil when the text was put
+    ///   together from parts of it. An error then does not show a line.
+    func read(_ sql: String, maxRows: Int? = nil, lineOffset: Int? = 0) throws -> ResultSet {
         if let query = try Self.queryForPragma(sql) {
-            return try read(query, maxRows: maxRows)
+            return try read(query, maxRows: maxRows, lineOffset: nil)
         }
         guard try QueryParser.isOneQuery(sql) else {
-            return try prepare(checkedExplain(sql)).execute()
+            let explain = try checkedExplain(sql)
+            return try Self.namingLines(nil) { try prepare(explain).execute() }
         }
         try sideEffects.check(sql)
         guard let maxRows else { return try Self.namingLines(lineOffset) { try prepare(sql).execute() } }
         // Safe only because the text is known to be one query: parentheses cannot turn it into something else.
         // It does not fit into them when a comment follows its semicolon.
         let limited = "SELECT * FROM (\n\(StatementText.withoutTerminator(sql))\n) LIMIT \(maxRows)"
-        guard (try? QueryParser.isOneQuery(limited)) == true else { return try prepare(sql).execute() }
+        guard (try? QueryParser.isOneQuery(limited)) == true else {
+            return try Self.namingLines(lineOffset) { try prepare(sql).execute() }
+        }
+        let offsetInLimited = lineOffset.map { $0 + 1 }
         let statement: PreparedStatement
         do {
             statement = try prepare(limited)
         } catch {
             // DuckDB can take the text by itself although it refuses it in parentheses. If not, the first error is the one
             // to report: after some errors every other statement only fails because the transaction has ended.
-            guard let own = try? prepare(sql) else { return try Self.namingLines(1) { throw error } }
-            return try own.execute()
+            guard let own = try? prepare(sql) else { return try Self.namingLines(offsetInLimited) { throw error } }
+            return try Self.namingLines(lineOffset) { try own.execute() }
         }
-        return try Self.namingLines(1) { try statement.execute() }
+        return try Self.namingLines(offsetInLimited) { try statement.execute() }
     }
 
     /// Runs `body` and corrects the line that DuckDB's error shows, when `offset` lines stand before the text of the user.
-    private static func namingLines<Result>(_ offset: Int, _ body: () throws -> Result) throws -> Result {
+    /// Without an offset the line is left out.
+    private static func namingLines<Result>(_ offset: Int?, _ body: () throws -> Result) throws -> Result {
         do {
             return try body()
         } catch {
             let message = DatabaseManager.extractMessage(from: error)
-            guard offset > 0, let mark = message.range(of: "\nLINE ", options: [.literal, .backwards]),
+            guard offset != 0, let mark = message.range(of: "\nLINE ", options: [.literal, .backwards]),
                 let end = message[mark.upperBound...].firstIndex(of: ":"), let line = Int(message[mark.upperBound..<end])
             else { throw DatabaseManager.readError(message) }
             // An error in something the query leads to can point to the start of the whole text, which is not the user's.
-            throw DatabaseManager.readError(line > offset
-                ? message.replacingCharacters(in: mark.upperBound..<end, with: String(line - offset))
-                : message[..<mark.lowerBound].trimmingCharacters(in: .newlines))
+            guard let offset, line > offset else {
+                throw DatabaseManager.readError(message[..<mark.lowerBound].trimmingCharacters(in: .newlines))
+            }
+            throw DatabaseManager.readError(message.replacingCharacters(in: mark.upperBound..<end, with: String(line - offset)))
         }
     }
 
@@ -132,60 +154,68 @@ struct ReadOnlyGuard {
 
     // MARK: - Looking up without planning
 
-    /// The name, type and nullability of the columns of a table or view as the catalog has them, without planning a view;
-    /// empty when `table` is not the name of one.
-    func columnsInCatalog(of table: String) throws -> [[String?]] {
+    /// The name, type and nullability of the columns of a table or view as the catalog has them, without planning a view.
+    /// Those of DuckDB are left out: `TABLES` is a word of `DESCRIBE`, not the name of `information_schema.tables`.
+    /// Empty when `table` is not the name of one, and nil when it fits more than one: which of them DuckDB takes is not
+    /// worked out here.
+    func columnsInCatalog(of table: String) throws -> [[String?]]? {
         guard let name = try QueryParser.tableName(table) else { return [] }
-        let searchPath = try SearchPath(of: connection)
         let rows = try connection.textRows("""
             SELECT database_name, schema_name, table_name, column_name, data_type, CASE WHEN is_nullable THEN 'YES' ELSE 'NO' END
-            FROM system.main.duckdb_columns() ORDER BY column_index
+            FROM system.main.duckdb_columns() WHERE NOT internal ORDER BY column_index
             """)
-        let tables = Dictionary(grouping: rows.filter { QueryParser.folded($0[2] ?? "") == name.name }) {
-            Place(database: QueryParser.folded($0[0] ?? ""), schema: QueryParser.folded($0[1] ?? ""))
-        }
-        let place = tables.keys.compactMap { place in searchPath.rank(of: place, catalog: name.catalog, schema: name.schema).map { (place, $0) } }
-            .min { $0.1 < $1.1 }?.0
-        return place.flatMap { tables[$0] }?.map { Array($0[3...5]) } ?? []
+        let tables = Dictionary(grouping: rows.filter { row in
+            let place = row[0...2].map { QueryParser.folded($0 ?? "") }
+            guard place[2] == name.name else { return false }
+            if !name.catalog.isEmpty { return place[0] == name.catalog && place[1] == name.schema }
+            // DuckDB reads the `x` in `x.t` as a schema or as a database.
+            return name.schema.isEmpty || name.schema == place[1] || name.schema == place[0]
+        }) { Array($0[0...2]) }
+        return tables.count > 1 ? nil : tables.values.first?.map { Array($0[3...5]) } ?? []
     }
 }
 
-/// A schema of a database, with A-Z as a-z.
-private struct Place: Hashable {
-    let database: String
-    let schema: String
-}
+/// The temporary tables before a query in a transaction of the user.
+///
+/// DuckDB lets a query that reads fill temporary tables: `read_csv` keeps the lines it rejects there, in new tables or in
+/// those of an earlier call. A transaction of the user is not rolled back, so what a query added is taken out again.
+private struct TemporaryTables {
+    private let connection: Connection
+    private let rows: [String: Int]
+    private let types: Set<String>
 
-/// Where DuckDB looks for a table.
-private struct SearchPath {
-    private let current: Place
-    /// The setting as a text; the names in it are not taken apart, only looked for.
-    private let setting: String
-
-    init(of connection: Connection) throws {
-        let row = try connection.textRows("""
-            SELECT system.main.current_database()::VARCHAR, system.main.current_schema()::VARCHAR,
-                (SELECT value::VARCHAR FROM system.main.duckdb_settings() WHERE name = 'search_path')
-            """)[0]
-        current = Place(database: QueryParser.folded(row[0] ?? ""), schema: QueryParser.folded(row[1] ?? ""))
-        setting = QueryParser.folded(row[2] ?? "").replacingOccurrences(of: "\"\"", with: "\"", options: .literal)
+    init(on connection: Connection) throws {
+        self.connection = connection
+        (rows, types) = try Self.read(connection)
     }
 
-    /// How early DuckDB looks in a place for a name with this catalog and schema, or nil when it does not. DuckDB reads the
-    /// `x` in `x.t` as a schema or as a database.
-    func rank(of place: Place, catalog: String, schema: String) -> Int? {
-        if !catalog.isEmpty { return catalog == place.database && schema == place.schema ? 0 : nil }
-        let isKnownDatabase = ["temp", current.database].contains(place.database) || isInSetting(place.database)
-        let isKnownSchema = ["main", current.schema].contains(place.schema) || isInSetting(place.schema)
-        if !schema.isEmpty {
-            if schema == place.schema, isKnownDatabase { return 0 }
-            return schema == place.database && isKnownSchema ? 1 : nil
+    /// Takes out what was added since this was made.
+    func restore() throws {
+        let (rowsNow, typesNow) = try Self.read(connection)
+        for (table, count) in rowsNow {
+            guard let before = rows[table] else {
+                try connection.execute("DROP TABLE \(Self.path(table))")
+                continue
+            }
+            guard count > before else { continue }
+            // New rows are the last ones.
+            try connection.execute("""
+                DELETE FROM \(Self.path(table)) WHERE rowid IN (SELECT rowid FROM \(Self.path(table)) ORDER BY rowid DESC LIMIT \(count - before))
+                """)
         }
-        guard isKnownDatabase, isKnownSchema else { return nil }
-        if place.database == "temp" { return 0 }
-        if place == current { return 1 }
-        return isInSetting(place.schema) ? 2 : 3
+        for type in typesNow.subtracting(types) { try connection.execute("DROP TYPE \(Self.path(type))") }
     }
 
-    private func isInSetting(_ name: String) -> Bool { setting.range(of: name, options: .literal) != nil }
+    private static func read(_ connection: Connection) throws -> (rows: [String: Int], types: Set<String>) {
+        var rows: [String: Int] = [:]
+        let place = "database_name = 'temp' AND schema_name = 'main'"
+        for table in try connection.textRows("SELECT table_name FROM system.main.duckdb_tables() WHERE \(place)").compactMap(\.[0]) {
+            rows[table] = try connection.textRows("SELECT system.main.count_star()::VARCHAR FROM \(path(table))")[0][0].flatMap(Int.init)
+        }
+        return (rows, Set(try connection.textRows("SELECT type_name FROM system.main.duckdb_types() WHERE \(place)").compactMap(\.[0])))
+    }
+
+    private static func path(_ name: String) -> String {
+        "temp.main.\"\(name.replacingOccurrences(of: "\"", with: "\"\"", options: .literal))\""
+    }
 }

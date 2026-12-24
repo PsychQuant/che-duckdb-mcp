@@ -268,11 +268,16 @@ public actor DatabaseManager {
     /// - Returns: Column information
     public func describeTable(_ table: String) async throws -> [ColumnInfo] {
         do {
-            return try describe("DESCRIBE \(table)")
+            return try describe("DESCRIBE \(table)", lineOffset: nil)
         } catch let refusal as DatabaseError {
             // DuckDB plans a view to describe it. One that may not be planned can still be looked up.
             guard case .queryNotAllowed = refusal else { throw refusal }
-            let columns = try read { try $0.columnsInCatalog(of: table) }
+            guard let columns = try read({ try $0.columnsInCatalog(of: table) }) else {
+                throw DatabaseError.queryNotAllowed("""
+                    \(table) is refused in a query, and more than one table or view has this name. To describe one of them, \
+                    write it as database.schema.name.
+                    """)
+            }
             guard !columns.isEmpty else { throw refusal }
             return columns.map { ColumnInfo(name: $0[0] ?? "", type: $0[1] ?? "", nullable: $0[2] == "YES") }
         }
@@ -291,7 +296,7 @@ public actor DatabaseManager {
         }
     }
 
-    private func describe(_ sql: String, lineOffset: Int = 0) throws -> [ColumnInfo] {
+    private func describe(_ sql: String, lineOffset: Int? = 0) throws -> [ColumnInfo] {
         try read { session in
             let result = try session.read(sql, lineOffset: lineOffset)
             // `DESCRIBE TABLES` lists tables and has other columns.

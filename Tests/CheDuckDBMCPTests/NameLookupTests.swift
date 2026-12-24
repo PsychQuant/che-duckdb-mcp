@@ -51,12 +51,21 @@ struct NameLookupTests {
         let db = try await TemporaryDatabase(extraSetup: Self.setup + ["CREATE SCHEMA main2", "CREATE VIEW p.harmless AS SELECT 1 AS n"])
         let manager = try await db.connect()
         let before = try await sequence(manager)
-        for change in ["USE p", "SET schema = 'arch'", "SET search_path = 'p,arch'", "USE system.main", "USE memory", "USE temp"] {
-            _ = try? await manager.execute(change)
-            for sql in ["FROM query_table('test.main.v')", "FROM query_table('test.p.v')", "FROM test.p.v", "FROM test.main.v", "SELECT nextval('test.main.s')", "FROM enable_logging()"] {
+        _ = try await manager.execute("ATTACH ':memory:' AS other")
+        // Only `arch.v` has no side effects.
+        for (change, readsV) in [("USE p", false), ("USE test.p", false), ("SET schema = 'arch'", true), ("SET search_path = 'p,arch'", false), ("SET search_path = 'arch,p'", true), ("USE other", false)] {
+            _ = try await manager.execute(change)
+            for sql in ["FROM query_table('test.main.v')", "FROM query_table('test.p.v')", "FROM test.p.v", "FROM test.main.v", "FROM p.v", "SELECT nextval('test.main.s')", "FROM enable_logging()"] {
                 await #expect(throws: CheDuckDBMCP.DatabaseError.self, "\(change); \(sql)") { _ = try await manager.query(sql) }
             }
-            for sql in ["FROM query_table('main.v')", "FROM query_table('v')", "FROM p.v"] { _ = try? await manager.query(sql) }
+            // `query_table` takes `main.v` as `v`.
+            for sql in ["FROM query_table('main.v')", "FROM query_table('v')", "FROM v"] {
+                if readsV {
+                    #expect(try await manager.scalar(sql) == "7", "\(change); \(sql)")
+                } else {
+                    await #expect(throws: CheDuckDBMCP.DatabaseError.self, "\(change); \(sql)") { _ = try await manager.query(sql) }
+                }
+            }
             #expect(try await manager.loggingIsOff())
         }
         _ = try await manager.execute("USE test")
@@ -134,6 +143,34 @@ struct NameLookupTests {
         #expect(try await manager.loggingIsOff())
     }
 
+    // spectra-scenario: read-only-queries / A read that cannot be checked / next to a function named with its schema, with names of the other kind
+    /// DuckDB looks for functions apart from tables and views, and for the name of a database last.
+    @Test func `A name is compared only with names of its kind`() async throws {
+        let db = try await TemporaryDatabase(extraSetup: ["CREATE SEQUENCE s", "CREATE TABLE same AS SELECT 3 AS a", "CREATE MACRO same() AS system.main.nextval('s')", "CREATE VIEW ln AS SELECT system.main.nextval('s') AS n"])
+        let file = db.file("log.duckdb")
+        try FileManager.default.copyItem(atPath: db.path, toPath: file)
+        let manager = DatabaseManager()
+        try await manager.connect(path: file)
+        for sql in ["SELECT 1", "FROM t", "SHOW TABLES", "SELECT log(10)", "SELECT ln(1)", "FROM same", "FROM log.main.t"] {
+            #expect(try await manager.query(sql).rowCount >= 1, "\(sql)")
+        }
+        for sql in ["FROM ln", "SELECT same()", "FROM log"] {
+            await #expect(throws: CheDuckDBMCP.DatabaseError.self, "\(sql)") { _ = try await manager.query(sql) }
+        }
+    }
+
+    // spectra-scenario: read-only-queries / A read that cannot be checked / the words for a generated column in a text
+    @Test func `The words for a generated column in a text are only a text`() async throws {
+        let db = try await TemporaryDatabase(extraSetup: [
+            "CREATE SEQUENCE s", "CREATE VIEW direct AS SELECT system.main.nextval('s') AS n",
+            "CREATE TABLE words (a INTEGER, b VARCHAR DEFAULT ' GENERATED ALWAYS AS(system.main.nextval(1)')", "INSERT INTO words (a) VALUES (1)",
+            "CREATE TABLE mixed (a INTEGER, b VARCHAR DEFAULT ' GENERATED ALWAYS AS(', n BIGINT GENERATED ALWAYS AS (system.main.nextval('s')))", "INSERT INTO mixed (a) VALUES (1)",
+        ])
+        let manager = try await db.connect()
+        #expect(try await manager.scalar("SELECT a FROM words") == "1")
+        await #expect(throws: CheDuckDBMCP.DatabaseError.self) { _ = try await manager.query("SELECT a FROM mixed") }
+    }
+
     /// DuckDB has the two but does not take a function with side effects there. If that changes, the check has to change.
     @Test func `Escaped names and defaults of macros do not name a function`() async throws {
         let db = try await TemporaryDatabase(extraSetup: ["CREATE SEQUENCE s"])
@@ -162,7 +199,7 @@ struct NameLookupTests {
 
     // spectra-scenario: read-only-queries / A transaction the user opened / nothing is left behind
     @Test func `The macros do not stay and do not replace macros of the user`() async throws {
-        let db = try await TemporaryDatabase(extraSetup: ["CREATE SEQUENCE s", "CREATE VIEW logs AS FROM enable_logging()"])
+        let db = try await TemporaryDatabase(extraSetup: ["CREATE SEQUENCE s", "CREATE VIEW logs AS FROM enable_logging()", "CREATE VIEW seeded AS SELECT setseed(1) AS n"])
         let manager = try await db.connect()
         let count = "SELECT 1 FROM duckdb_functions() WHERE database_name = 'temp'"
         _ = try await manager.query("FROM t")
@@ -177,6 +214,13 @@ struct NameLookupTests {
                 await #expect(throws: CheDuckDBMCP.DatabaseError.self) { _ = try await manager.query(refused) }
             }
             #expect(try await manager.execute(count) == 2)
+            if sql == "SELECT 1" {
+                await #expect(throws: CheDuckDBMCP.DatabaseError.self) { _ = try await manager.query("SELECT setseed(1)") }
+            } else {
+                #expect(try await manager.scalar("SELECT setseed(1)") == "2")
+                #expect(try await manager.scalar("FROM seeded") == "2")
+                await #expect(throws: CheDuckDBMCP.DatabaseError.self) { _ = try await manager.query("SELECT system.main.setseed(1)") }
+            }
             #expect(try await manager.loggingIsOff())
         }
         _ = try await manager.execute("COMMIT")

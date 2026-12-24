@@ -179,14 +179,13 @@ id,name
    - Refused although they may only read:
      - `query('…')`, `json_serialize_plan('…')` and `json_execute_serialized_sql(…)`, which get a statement as a text;
      - a `PIVOT` without `IN`, PRAGMAs other than those above, and a text with a NUL character;
-     - `DESCRIBE`, `SHOW`, `SUMMARIZE` or `EXPLAIN` of something refused, and a statement in which something refused is planned but would not run (`db_describe` gives the columns of a refused view or table by its name);
+     - `DESCRIBE`, `SHOW`, `SUMMARIZE` or `EXPLAIN` of something refused, and a statement in which something refused is planned but would not run (`db_describe` gives the columns of a refused view or table by its name; when others have the same name, write `database.schema.name`);
      - a macro with the name of a function that has a side effect;
-     - views that another client created without SQL;
-     - the parameters of `read_csv` for rejected lines, in a transaction opened with `db_execute`.
+     - views that another client created without SQL.
    - If a definition in the database names a function with side effects with its schema, such as `system.main.nextval('s')`, or if there is a view without SQL, these are refused too:
-     - everything that has the name of that view, macro or table in any schema, or the name of the database such a view or table is in, and everything that uses it;
+     - every table and view that has the name of that view or table in any schema, or the name of the database it is in, every macro that has the name of that macro, and everything that uses one of these;
      - `query_table()`, `pragma_show()`, `pragma_table_info()`, `PRAGMA show`, `PRAGMA table_info`, built-in macros that use them, such as `histogram()`, and everything whose definition names one of these functions with its schema;
-     - every statement, if DuckDB has a function or view of its own with that name, because DuckDB can use it in any statement.
+     - every statement, if that view or table has the name of a view of DuckDB, or that macro the name of a function of DuckDB, because DuckDB can use it in any statement.
    - Tables that `read_csv(…, store_rejects = true)` fills are gone after the call. To keep them, run the statement with `db_execute`.
    - While a transaction opened with `db_execute` has not ended, `db_query` reads inside it.
 2. **Row limit**: `db_query` returns at most `limit` rows (default 1000), also when the statement has a `LIMIT` of its own. When two columns have the same name, DuckDB can add a suffix to the second (`a`, `a_1`).

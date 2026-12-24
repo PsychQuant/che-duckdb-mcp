@@ -14,8 +14,6 @@ enum QueryParser {
         var functionsWithSchema: Set<String> = []
         /// Tables, views and common table expressions, without their schema.
         var tables: Set<String> = []
-        /// Named arguments of table functions, written as `name = value` or `name := value`.
-        var parameters: Set<String> = []
     }
 
     private static let connection = Result {
@@ -47,16 +45,14 @@ enum QueryParser {
             WITH query AS MATERIALIZED (
                 SELECT key::VARCHAR AS id, json_serialize_sql(json_extract_string(value, '$')) AS parsed FROM json_each($1::VARCHAR)
             ), part AS MATERIALIZED (
-                SELECT query.id, part.parent, part.key::VARCHAR AS key, part.fullkey, json_extract_string(part.atom, '$') AS text
+                SELECT query.id, part.parent, part.key::VARCHAR AS key, json_extract_string(part.atom, '$') AS text
                 FROM query, json_tree(query.parsed) AS part
-                WHERE part.type = 'VARCHAR' AND part.atom <> '""' AND part.key IN ('function_name', 'schema', 'table_name', 'alias', '0')
+                WHERE part.type = 'VARCHAR' AND part.atom <> '""' AND part.key IN ('function_name', 'schema', 'table_name')
             )
             SELECT id, 'query', NULL FROM query WHERE json_type(parsed, '$.statements[0].node') = 'OBJECT'
             UNION SELECT id, key, text FROM part WHERE key IN ('function_name', 'table_name')
             UNION SELECT id, 'with schema', max(text) FILTER (key = 'function_name') FROM part
                 WHERE key IN ('function_name', 'schema') GROUP BY id, parent HAVING count(DISTINCT key) = 2
-            UNION SELECT id, 'parameter', text FROM part
-                WHERE regexp_matches(fullkey, '\\.function\\.children\\[\\d+\\]\\.(alias|left\\.column_names\\[0\\])$')
             """, text: String(decoding: JSONEncoder().encode(queries), as: UTF8.self))
         var names: [Names?] = queries.map { _ in nil }
         for row in rows where row[1] == "query" { row[0].flatMap(Int.init).map { names[$0] = Names() } }
@@ -65,8 +61,7 @@ enum QueryParser {
             switch row[1] {
             case "function_name": names[index]?.functions.insert(text)
             case "with schema": names[index]?.functionsWithSchema.insert(text)
-            case "table_name": names[index]?.tables.insert(text)
-            default: names[index]?.parameters.insert(text)
+            default: names[index]?.tables.insert(text)
             }
         }
         return names

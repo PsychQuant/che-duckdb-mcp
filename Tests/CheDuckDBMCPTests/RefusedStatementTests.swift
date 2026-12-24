@@ -117,7 +117,7 @@ struct RefusedStatementTests {
         "SELECT * FROM json_execute_serialized_sql(json_serialize_sql('SELECT * FROM enable_logging()'))",
         "EXPLAIN ANALYZE SELECT * FROM enable_logging()",
         "SUMMARIZE SELECT * FROM enable_logging()", "SUMMARIZE logs", "SELECT * FROM main.LOGS",
-        "SELECT * FROM system.main.\"Enable_Logging\"()", "WITH w AS (SELECT * FROM enable_logging()) SELECT * FROM t",
+        "SELECT * FROM system.main.\"Enable_Logging\"()", "WITH w AS (SELECT * FROM enable_logging()) SELECT * FROM t, w",
         "SELECT write_log('x')", "SELECT setseed(0.5)",
         "SELECT * FROM \"on \"\"logs\"\"\"", "SELECT * FROM started()", "SELECT * FROM query_table('logs')", "SELECT counted('logs')",
         "FROM one_mark", "FROM two_marks", "FROM quoted()", "FROM query_table('main.\u{0301}v')", "SELECT note FROM noted", "SELECT note FROM (FROM noted_view)",
@@ -286,6 +286,21 @@ struct RefusedStatementTests {
         }
         let after = try await State(db, manager)
         #expect(before == after)
+    }
+
+    // spectra-scenario: read-only-queries / Statements that read / a common table expression that nothing uses
+    @Test func `A call that DuckDB does not make is not refused`() async throws {
+        let db = try await TemporaryDatabase(extraSetup: ["CREATE VIEW logs AS FROM enable_logging()"])
+        let manager = try await db.connect()
+        for body in ["FROM enable_logging()", "FROM logs"] {
+            for word in ["", "MATERIALIZED "] {
+                #expect(try await manager.query("WITH w AS \(word)(\(body)) SELECT * FROM t").rowCount == 3)
+                await #expect(throws: CheDuckDBMCP.DatabaseError.self) {
+                    _ = try await manager.query("WITH w AS \(word)(\(body)) SELECT * FROM t, w")
+                }
+            }
+        }
+        #expect(try await manager.loggingIsOff())
     }
 
     /// Texts for which it does not matter whether they are refused, as long as nothing changes: the function does not run,

@@ -26,10 +26,13 @@ struct StatementText {
         var text = StatementText(sql)
         while text.take(";") {}
         guard text.take(word: ["pragma"]) != nil else { return nil }
-        guard let name = text.takeWord() else { return (nil, "") }
+        guard let name = text.takeWord() ?? text.takeQuotedName() else { return (nil, "") }
         var argument = ""
         if text.take("(") {
             guard let taken = text.takeArgument(), text.take(")") else { return (nil, "") }
+            argument = taken
+        } else if text.take("=") {
+            guard let taken = text.takeArgument() else { return (nil, "") }
             argument = taken
         }
         while text.take(";") {}
@@ -117,6 +120,11 @@ struct StatementText {
         return nil
     }
 
+    /// Takes a name in quotation marks, without the marks.
+    private mutating func takeQuotedName() -> String? {
+        takeQuoted("\"").map { String($0.dropFirst().dropLast()).replacingOccurrences(of: "\"\"", with: "\"", options: .literal) }
+    }
+
     /// Takes the options of an `EXPLAIN`, such as `(ANALYZE, FORMAT json)`, and returns them without comments.
     private mutating func takeOptions() -> String? {
         let start = position
@@ -175,6 +183,7 @@ struct StatementText {
         if let quoted = takeQuoted("'") ?? takeDollarQuoted() ?? takeEscaped() { return quoted }
         var parts: [String] = []
         repeat {
+            // The marks stay: the text is read as a name again.
             guard let part = takeWord() ?? takeQuoted("\"") else { return nil }
             parts.append(part)
         } while take(".")

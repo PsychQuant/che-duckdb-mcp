@@ -37,6 +37,7 @@ struct ReadStatementTests {
         ("PRAGMA show_databases", 1), ("PRAGMA show_tables_expanded", 1), ("PRAGMA platform", 1), ("PRAGMA user_agent", 1),
         ("PRAGMA metadata_info", 1), ("PRAGMA collations", 1),
         (";EXPLAIN SELECT 1", 1), (" ; -- c\n; PRAGMA version", 1), ("PRAGMA table_info($$t$$)", 2), ("PRAGMA table_info($q$t$q$); -- c", 2), ("PRAGMA table_info(E'\\x74')", 2),
+        ("PRAGMA \"version\"", 1), ("PRAGMA \"Version\";", 1), ("PRAGMA table_info='t'", 2), ("PRAGMA table_info = t; -- c", 2), ("PRAGMA \"table_info\"=main.\"t\"", 2),
         ("SELECT * FROM t;", 3), ("SELECT * FROM t; -- limit", 3), ("SELECT * FROM t -- limit", 3), ("/* a */ SELECT * FROM t ; ", 3),
         ("SELECT * FROM query_table('t')", 3), ("SELECT * FROM range(3)", 3), ("SELECT * FROM t, LATERAL (SELECT a + 1)", 3),
         ("SELECT 'DROP TABLE t; COPY t TO x' AS text", 1), ("SELECT 'enable_logging()' AS text", 1),
@@ -89,6 +90,8 @@ struct ReadStatementTests {
         ("SELECT a,\n nothing FROM t", "LINE 2:  nothing FROM t"),
         ("FROM query_table('nothing')", "nothing does not exist"), ("SELECT * FROM t\nWHERE a = (SELECT nothing)", "LINE 2: WHERE a = (SELECT nothing)"),
         ("PRAGMA version('x')", "does not take an argument"), ("PRAGMA database_size(x)", "does not take an argument"), ("PRAGMA table_info", "pragma_table_info"),
+        ("PRAGMA version='x'", "does not take an argument"), ("PRAGMA table_info('nothing')", "nothing does not exist"), ("PRAGMA table_info='nothing'", "nothing does not exist"), ("PRAGMA show('nothing')", "nothing does not exist"),
+        ("EXPLAIN SELECT nothing", "\"nothing\" was not found"), ("EXPLAIN ANALYZE\nSELECT CAST(b AS INTEGER) FROM t", "Could not convert string 'x'"),
     ])
     func `An error names what the user wrote`(sql: String, words: String) async throws {
         let db = try await TemporaryDatabase()
@@ -101,6 +104,8 @@ struct ReadStatementTests {
             }
             #expect(reason.contains(words))
             #expect(!reason.contains("aborted") && !reason.contains("SELECT * FROM ("))
+            // For a PRAGMA and an EXPLAIN the tools put the statement together, so its lines are not those of the user.
+            if sql.hasPrefix("PRAGMA") || sql.hasPrefix("EXPLAIN") { #expect(!reason.contains("LINE ")) }
         }
         #expect(try await manager.rowsInT() == "3")
     }
@@ -165,19 +170,32 @@ struct ReadStatementTests {
         for sql in queries { #expect(try await manager.query(sql).rowCount >= 1) }
     }
 
-    @Test func `A refused view is described wherever DuckDB finds it`() async throws {
+    // spectra-scenario: read-only-queries / Statements that read / a refused view with a name that others have
+    @Test func `A refused view is described when its name fits nothing else`() async throws {
         let db = try await TemporaryDatabase(extraSetup: [
             "CREATE SEQUENCE s", "CREATE SCHEMA o", "CREATE SCHEMA p", "CREATE VIEW numbered AS SELECT nextval('s') AS n",
             "CREATE VIEW o.numbered AS SELECT nextval('s') AS in_o", "CREATE VIEW p.other AS SELECT nextval('s') AS in_p",
         ])
         let manager = try await db.connect()
-        #expect(try await manager.describeTable("numbered").map(\.name) == ["n"])
-        _ = try await manager.execute("USE p")
-        #expect(try await manager.describeTable("numbered").map(\.name) == ["n"])
-        _ = try await manager.execute("SET search_path = 'o,p'")
-        #expect(try await manager.describeTable("numbered").map(\.name) == ["in_o"])
+        for change in ["USE main", "USE p", "SET search_path = 'o,p'", "BEGIN"] {
+            _ = try await manager.execute(change)
+            // Which of the two DuckDB would take depends on the search path. It is not guessed, so it is the same each time.
+            let error = await #expect(throws: DatabaseError.self) { _ = try await manager.describeTable("numbered") }
+            #expect("\(try #require(error))".contains("database.schema.name"))
+            #expect(try await manager.describeTable("main.numbered").map(\.name) == ["n"])
+            #expect(try await manager.describeTable("test.o.numbered").map(\.name) == ["in_o"])
+            #expect(try await manager.describeTable("p.other").map(\.name) == ["in_p"])
+            await #expect(throws: DatabaseError.self) { _ = try await manager.query("FROM p.other") }
+        }
         #expect(try await manager.describeTable("other").map(\.name) == ["in_p"])
-        await #expect(throws: DatabaseError.self) { _ = try await manager.query("FROM other") }
+    }
+
+    @Test func `An error of db_describe does not show the statement of the tool`() async throws {
+        let db = try await TemporaryDatabase()
+        let manager = try await db.connect()
+        let error = await #expect(throws: DatabaseError.self) { _ = try await manager.describeTable("nothing") }
+        let words = "\(try #require(error))"
+        #expect(words.contains("nothing does not exist") && !words.contains("DESCRIBE"))
     }
 
     @Test func `Temporary tables and settings of the session are visible`() async throws {
@@ -201,15 +219,45 @@ struct ReadStatementTests {
             #expect(try await manager.query(sql).rowCount == 2)
             #expect(try await manager.rowsInT() == "3")
         }
-        // A transaction of the user is not rolled back, so the call is refused there.
-        _ = try await manager.execute("BEGIN")
-        for sql in ["SELECT * FROM \(call)", "SELECT * FROM \(call.replacingOccurrences(of: " = true", with: " := true"))", "SELECT * FROM errors"] {
-            await #expect(throws: DatabaseError.self) { _ = try await manager.query(sql) }
+        // A transaction of the user is not rolled back, but nothing is left in it either.
+        let left = "SELECT 1 FROM duckdb_tables() WHERE temporary UNION ALL SELECT 1 FROM duckdb_types() WHERE type_name = 'CSV_ERROR_TYPE'"
+        for begin in ["BEGIN", "BEGIN TRANSACTION READ ONLY"] {
+            _ = try await manager.execute(begin)
+            for sql in ["SELECT * FROM \(call)", "SELECT * FROM errors", "FROM query_table('errors')"] {
+                #expect(try await manager.query(sql).rowCount == 2)
+                #expect(try await manager.execute(left) == 0)
+                #expect(try await manager.rowsInT() == "3")
+            }
+            // Also when the query fails after it has read the file.
+            await #expect(throws: DatabaseError.self) { _ = try await manager.query("SELECT error(a::VARCHAR) FROM errors") }
+            _ = try await manager.execute("ROLLBACK")
+            #expect(try await manager.execute(left) == 0)
         }
-        #expect(try await manager.rowsInT() == "3")
-        _ = try await manager.execute("ROLLBACK")
         _ = try await manager.execute("SELECT * FROM \(call.replacingOccurrences(of: "'t'", with: "'rejected'"))")
         #expect(try await manager.scalar("SELECT count(*) FROM rejected") == "1")
+    }
+
+    // spectra-scenario: read-only-queries / A transaction the user opened / tables of an earlier call for rejected lines
+    @Test func `Rejected lines the user kept stay as they are`() async throws {
+        let db = try await TemporaryDatabase(extraSetup: ["CREATE SCHEMA arch", "CREATE TABLE arch.errors AS SELECT 7 AS n"])
+        try "a\n1\nbad\n3\n".write(toFile: db.file("bad.csv"), atomically: true, encoding: .utf8)
+        let manager = try await db.connect()
+        _ = try await manager.execute("CREATE VIEW errors AS SELECT * FROM read_csv('\(db.file("bad.csv"))', columns = {'a': 'INTEGER'}, header = true, store_rejects = true)")
+        for (begin, end) in [("SELECT 1", "SELECT 1"), ("BEGIN", "COMMIT")] {
+            _ = try await manager.execute(begin)
+            _ = try await manager.execute("FROM errors")
+            let before = try await manager.query("SELECT scan_id, line FROM reject_errors ORDER BY rowid").rows
+            #expect(try await manager.query("FROM errors").rowCount == 2)
+            #expect(try await manager.query("SELECT scan_id, line FROM reject_errors ORDER BY rowid").rows == before)
+            #expect(try await manager.scalar("SELECT count(*) FROM reject_scans") == "\(before.count)")
+            _ = try await manager.execute(end)
+            #expect(try await manager.query("SELECT scan_id, line FROM reject_errors ORDER BY rowid").rows == before)
+        }
+        // A view that keeps rejected lines is no reason to refuse others.
+        _ = try await manager.execute("BEGIN")
+        for sql in ["FROM arch.errors", "FROM query_table('t')", "PRAGMA table_info('t')", "FROM histogram('t', a)"] {
+            #expect(try await manager.query(sql).rowCount >= 1, "\(sql)")
+        }
     }
 
     // spectra-scenario: read-only-queries / A transaction the user opened / reading before the commit

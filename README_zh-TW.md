@@ -179,14 +179,13 @@ id,name
    - 可能只是讀取，但也拒絕：
      - `query('…')`、`json_serialize_plan('…')`、`json_execute_serialized_sql(…)`，它們以文字收到敘述；
      - 沒有 `IN` 清單的 `PIVOT`、上面沒有列出的 PRAGMA、含 NUL 字元的文字；
-     - 對會被拒絕的對象下 `DESCRIBE`、`SHOW`、`SUMMARIZE` 或 `EXPLAIN`，以及 DuckDB 規劃時用到、但實際上不會執行到被拒絕對象的敘述（把檢視表或資料表的名稱交給 `db_describe` 仍可看到欄位）；
+     - 對會被拒絕的對象下 `DESCRIBE`、`SHOW`、`SUMMARIZE` 或 `EXPLAIN`，以及 DuckDB 規劃時用到、但實際上不會執行到被拒絕對象的敘述（把檢視表或資料表的名稱交給 `db_describe` 仍可看到欄位；有同名的對象時，請寫成 `database.schema.name`）；
      - 與有副作用的函式同名的巨集；
-     - 其他 client 不經 SQL 建立的檢視表；
-     - 以 `db_execute` 開啟的交易裡，`read_csv` 用來保留錯誤列的參數。
+     - 其他 client 不經 SQL 建立的檢視表。
    - 資料庫裡有定義把有副作用的函式連同 schema 寫出來（例如 `system.main.nextval('s')`），或有不經 SQL 建立的檢視表時，另外拒絕：
-     - 任何 schema 裡與那個檢視表、巨集或資料表同名的對象、與那個檢視表或資料表所在資料庫同名的對象，以及用到它們的對象；
+     - 任何 schema 裡與那個檢視表或資料表同名的資料表與檢視表、與它所在資料庫同名的資料表與檢視表、與那個巨集同名的巨集，以及用到這些的對象；
      - `query_table()`、`pragma_show()`、`pragma_table_info()`、`PRAGMA show`、`PRAGMA table_info`，用到它們的內建巨集（例如 `histogram()`），以及定義裡把這些函式連同 schema 寫出來的對象；
-     - 那個名稱與 DuckDB 自己的函式或檢視表相同時，所有敘述都拒絕，因為 DuckDB 在任何敘述裡都可能用到它。
+     - 那個檢視表或資料表與 DuckDB 自己的檢視表同名，或那個巨集與 DuckDB 自己的函式同名時，所有敘述都拒絕，因為 DuckDB 在任何敘述裡都可能用到它。
    - `read_csv(…, store_rejects = true)` 寫入的資料表在呼叫結束後不會留下；要保留請用 `db_execute` 執行。
    - 以 `db_execute` 開啟的交易還沒結束時，`db_query` 在該交易內讀取。
 2. **列數上限**：`db_query` 最多返回 `limit` 列（預設 1000），敘述自己有 `LIMIT` 時也一樣。兩個欄位同名時，DuckDB 可能替第二個加上後綴（`a`、`a_1`）。
