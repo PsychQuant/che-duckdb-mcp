@@ -12,7 +12,7 @@ A DuckDB file in a temporary folder. Its table `t` has the columns `a INTEGER` a
 
 ### Requirement: Query tools run one statement that only reads
 
-`db_query` and `db_describe` SHALL run exactly one statement, and only when it reads. The decision SHALL come from what DuckDB's parser finds: the number and type of the statements, and the functions, views and macros they name. The statement SHALL run in DuckDB's read-only transaction, unless the user has a transaction open. A text SHALL NOT be prepared before the parser has found that it is one query. The decision SHALL be the same each time the same text is sent to the same database. It SHALL NOT come from a search in the text of the statement, and it SHALL be the same whether or not the connection was opened with `read_only: true`. A refused call SHALL leave the database, the settings of the engine and the file system unchanged.
+`db_query` and `db_describe` SHALL run exactly one statement, and only when it reads. The decision SHALL come from what DuckDB's parser finds: the number and type of the statements, the functions, views, macros and tables they name, and the same names in the definitions of those. The statement SHALL run in DuckDB's read-only transaction and SHALL be rolled back, unless the user has a transaction open. A text SHALL NOT be prepared before the parser has found that it is one query. The decision SHALL be the same each time the same text is sent to the same database. It SHALL NOT come from a search in the text of the statement. Only the words before the query in an `EXPLAIN`, and the name and argument of a `PRAGMA`, are taken from the text, because the parser does not take these statements apart; the query they stand for SHALL be checked like any other. The decision SHALL be the same whether or not the connection was opened with `read_only: true`. No call SHALL change data, sequences, settings, the state of the session, attached databases or files, and none SHALL leave a table behind.
 
 #### Scenario: More than one statement
 
@@ -50,8 +50,8 @@ A DuckDB file in a temporary folder. Its table `t` has the columns `a INTEGER` a
 
 ##### Example: functions with side effects
 
-- **GIVEN** the database of the examples with a view on `enable_logging`, a view on that view, and macros that read the views
-- **WHEN** `db_query` gets a query of `enable_profiling`, `enable_logging`, `force_checkpoint`, `write_log` or `json_execute_serialized_sql`, directly, in a subquery, or through the views or macros
+- **GIVEN** the database of the examples with a view on `enable_logging`, a view on that view, macros that read the views, and a table with a generated column that calls `write_log`
+- **WHEN** `db_query` gets a query of `enable_profiling`, `enable_logging`, `force_checkpoint`, `write_log`, `setseed` or `json_execute_serialized_sql`, directly, in a subquery, or through the views, the macros or the generated column
 - **THEN** the call fails, and the folder and the settings are unchanged
 
 ##### Example: EXPLAIN ANALYZE of a statement that writes
@@ -72,10 +72,22 @@ A DuckDB file in a temporary folder. Its table `t` has the columns `a INTEGER` a
 - **WHEN** `db_query` gets a text in which an apostrophe has a combining character next to it, followed by a `COPY TO`
 - **THEN** the call fails and no file is written
 
+##### Example: arguments that run while a statement is planned
+
+- **GIVEN** the database of the examples with a sequence `s` and a view `drawn` on `range(nextval('s'))`
+- **WHEN** `db_query` gets `FROM range(nextval('s'))`, `EXPLAIN FROM range(nextval('s'))`, `DESCRIBE drawn`, `FROM pragma_show('drawn')`, `PRAGMA table_info('drawn')` or `SELECT json_serialize_plan('FROM drawn')`
+- **THEN** each call fails, and the sequence has not moved
+
+##### Example: tables for rejected lines
+
+- **GIVEN** the database of the examples, a CSV file with a line that cannot be read, and a view that reads the file with `store_rejects = true, rejects_table = 't'`
+- **WHEN** `db_query` reads the file with these parameters, directly and through the view
+- **THEN** its rows are returned and `t` still has 3 rows; in a transaction the user opened, the calls fail instead
+
 ---
 ### Requirement: Reads keep working
 
-`db_query` SHALL run every single statement that only reads, and `db_describe` SHALL describe tables, files and queries.
+`db_query` SHALL run every single statement that only reads, except those that the requirement "Reads that cannot be checked are refused" lists. `db_describe` SHALL describe tables, files and queries. A name, an alias or a text that only looks like the name of a function with side effects SHALL NOT make a call fail.
 
 #### Scenario: Statements that read
 
@@ -93,6 +105,18 @@ A DuckDB file in a temporary folder. Its table `t` has the columns `a INTEGER` a
 - **GIVEN** the database of the examples
 - **WHEN** `db_query` gets `WITH`, `FROM`, `VALUES`, `SHOW TABLES`, `DESCRIBE`, `SUMMARIZE`, `PIVOT` with an `IN` list, `EXPLAIN`, `EXPLAIN ANALYZE` of a query, `PRAGMA table_info('t')`, or a query with a trailing semicolon or comment
 - **THEN** each returns rows
+
+##### Example: names that only look like functions
+
+- **GIVEN** the database of the examples with a macro `b` that calls `enable_logging`, and a view that returns the text `call checkpoint() weekly, or run query(1)`
+- **WHEN** `db_query` reads the column `b`, the view with the text, or a column with the alias `query`
+- **THEN** the rows are returned
+
+##### Example: a view that is refused in a query
+
+- **GIVEN** the database of the examples with a view `numbered` that calls `nextval`
+- **WHEN** `db_describe` gets `numbered`
+- **THEN** its columns are returned, and the sequence has not moved
 
 ##### Example: what db_describe describes
 
@@ -114,7 +138,7 @@ A DuckDB file in a temporary folder. Its table `t` has the columns `a INTEGER` a
 ---
 ### Requirement: The row limit does not depend on the text
 
-`db_query` SHALL return at most `limit` rows. The words in the text SHALL NOT change that. The markdown output SHALL say when there were more rows.
+`db_query` SHALL return at most `limit` rows. The words in the text SHALL NOT change that. A column name that occurs twice MAY get a suffix, as DuckDB gives it in a subquery. The markdown output SHALL say when there were more rows.
 
 #### Scenario: The word limit in the text
 
@@ -136,7 +160,7 @@ A DuckDB file in a temporary folder. Its table `t` has the columns `a INTEGER` a
 ---
 ### Requirement: read_only opens the file read-only
 
-`db_connect` with `read_only: true` SHALL open the file in DuckDB's read-only mode, and `db_execute` SHALL refuse to run on that connection. A database in memory cannot be opened in that mode; there, `read_only: true` SHALL make `db_execute` refuse to run and nothing else.
+`db_connect` with `read_only: true` SHALL open the file in DuckDB's read-only mode, and `db_execute` SHALL refuse to run on that connection. A database in memory cannot be opened in that mode; there, `read_only: true` SHALL make `db_execute` refuse to run and nothing else. `db_connect` SHALL report a storage version mismatch only when DuckDB does; any other error SHALL keep DuckDB's message.
 
 #### Scenario: Opening with read_only
 
@@ -166,3 +190,42 @@ A DuckDB file in a temporary folder. Its table `t` has the columns `a INTEGER` a
 - **GIVEN** a copy of the database of the examples whose header has a storage version this engine does not know
 - **WHEN** it is connected
 - **THEN** the call fails with the storage version error and its advice
+
+##### Example: other errors on opening
+
+- **GIVEN** a file that is not a database, a folder that does not exist, and a folder that does not exist whose name has the words `storage version`
+- **WHEN** `db_connect` gets a path to each, without `read_only`
+- **THEN** each call fails with DuckDB's message and without the advice about storage versions
+
+---
+### Requirement: Reads that cannot be checked are refused
+
+The tools decide by names, before DuckDB plans the statement. So `db_query` SHALL refuse the following statements although they may only read, and SHALL refuse no others that read. The message SHALL say what is refused.
+
+- A statement given as a text: `query()`, `json_serialize_plan()` and `json_execute_serialized_sql()`.
+- `query_table()`, `pragma_show()`, `pragma_table_info()` and the built-in macros that use them, such as `histogram()`, when the database has a table or view that is refused and the name is not written out as a text without quotation marks.
+- A statement that names something refused without using the part with the side effect, such as another column of the same table, and `DESCRIBE`, `SHOW`, `SUMMARIZE` or `EXPLAIN` of something refused.
+- A view whose definition DuckDB does not give, because a client created it without SQL.
+- A `PIVOT` without an `IN` list, which DuckDB turns into several statements.
+- A `PRAGMA` that is not one of `collations`, `database_list`, `database_size`, `metadata_info`, `platform`, `show`, `show_databases`, `show_tables`, `show_tables_expanded`, `table_info`, `user_agent` and `version`.
+- The parameters of `read_csv` for rejected lines, in a transaction the user opened.
+- A text with a NUL character.
+
+`db_describe` SHALL refuse the same statements as `query`, and those that DuckDB's `DESCRIBE` does not accept in parentheses, such as `EXPLAIN` and `PRAGMA`. It SHALL describe every table and view by its name, also one that is refused in a query, without planning it.
+
+#### Scenario: A read that cannot be checked
+
+- **WHEN** the text is one of these statements
+- **THEN** the call fails, and the message says why
+
+##### Example: refused reads
+
+- **GIVEN** the database of the examples
+- **WHEN** `db_query` gets `SELECT * FROM query('SELECT 1')`, `PIVOT t ON b USING sum(a)`, `PRAGMA functions`, or `SELECT 1` with a NUL character at the end
+- **THEN** each call fails, with a message that names `query()`, `PIVOT with an IN list`, the PRAGMAs that are allowed, and the NUL character
+
+##### Example: a view without SQL
+
+- **GIVEN** a database file with a view that a client created through DuckDB's relational API, and a view on that view
+- **WHEN** `db_query` reads either view
+- **THEN** the call fails with a message about the definition, and a table of the same file can still be read
