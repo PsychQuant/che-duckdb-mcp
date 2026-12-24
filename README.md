@@ -101,7 +101,7 @@ After install, restart Claude Code / Claude Desktop to load the new MCP server.
 | Tool | Description | Read-Only |
 |------|-------------|-----------|
 | `db_connect` | Connect to database (file or in-memory) | ✗ |
-| `db_query` | Execute SELECT queries | ✓ |
+| `db_query` | Run one statement that only reads | ✓ |
 | `db_execute` | Execute DDL/DML statements | ✗ |
 | `db_list_tables` | List all tables and views | ✓ |
 | `db_describe` | Describe table structure or query result | ✓ |
@@ -173,10 +173,14 @@ id,name
 
 ## Security Considerations
 
-1. **Query Validation**: `db_query` only allows SELECT, WITH, SHOW, DESCRIBE, EXPLAIN, PRAGMA
-2. **Resource Limits**: Default limit of 1000 rows per query
-3. **Read-Only Mode**: Support for opening databases in read-only mode
-4. **Local Access Only**: Only local files supported, no remote connections
+1. **Query tools only read**: `db_query` and `db_describe` run one statement, and only if it reads, whether or not the database was opened read-only. DuckDB's parser, a read-only transaction and DuckDB's plan of the statement decide that, not a search in the text.
+   - Allowed: `SELECT`, `WITH`, `FROM`, `VALUES`, `SHOW`, `DESCRIBE`, `SUMMARIZE`, `PIVOT` with an `IN` list, `EXPLAIN` of one of these, and the PRAGMAs `collations`, `database_list`, `database_size`, `metadata_info`, `platform`, `show`, `show_databases`, `show_tables`, `show_tables_expanded`, `table_info`, `user_agent` and `version`. Reading CSV, Parquet and other files works.
+   - Refused: several statements in one call, and everything that changes data, settings, attached databases, extensions or files, such as `COPY … TO`, `EXPORT`, `ATTACH`, `SET`, `nextval` or `enable_logging()`. Use `db_execute` for those.
+   - While a transaction opened with `db_execute` has not ended, `db_query` reads inside it. If the database has sequences, it asks for `COMMIT` or `ROLLBACK` first.
+2. **Row limit**: `db_query` returns at most `limit` rows (default 1000), also when the statement has a `LIMIT` of its own
+3. **Read-only mode**: with `read_only: true`, DuckDB opens the file read-only and `db_execute` is refused. The file must exist. An in-memory database has no such mode; there, `read_only: true` only makes `db_execute` be refused.
+4. **Local files only**: `db_connect` opens local files, no remote connections
+5. **Not a sandbox**: a query can read every file the server process can read. Functions of extensions you load with `db_execute` are not checked for side effects.
 
 ---
 

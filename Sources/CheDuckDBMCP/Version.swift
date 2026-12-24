@@ -46,7 +46,7 @@ public enum AppVersion {
 
             Database Tools (6):
             - db_connect       Connect to a DuckDB database
-            - db_query         Execute SELECT queries
+            - db_query         Run one statement that only reads
             - db_execute       Execute DDL/DML statements
             - db_list_tables   List tables and views
             - db_describe      Describe table or query structure

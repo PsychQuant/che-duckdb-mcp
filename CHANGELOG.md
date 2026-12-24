@@ -7,7 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **`db_query` and `db_describe` only read** (PsychQuant/che-duckdb-mcp#3). Both could drop tables and write files, for example with `SELECT 1 LIMIT 1; DROP TABLE a`. They now run one statement, and only if DuckDB's parser, a read-only transaction and DuckDB's plan show that it reads. This does not depend on `read_only`.
+- **`db_connect` with `read_only: true` opens the file in DuckDB's read-only mode**. Before, only `db_execute` looked at the flag. The file must now exist; before, a missing file was created.
+
+### Changed
+
+- `db_query` returns at most `limit` rows whatever the text contains. Before, the word `limit` anywhere in the text switched the limit off in DuckDB, and the rows were cut off only after all of them had been produced. A negative `limit` is an error; before, it ended the server.
+- `EXPLAIN` and the PRAGMAs that only report now work in `db_query` without the word `limit` in the text. Other PRAGMAs are refused.
+- The markdown output of a result that was cut off says that there are more rows, not how many.
+
 ### Fixed
+
+- `db_connect` reports a storage version mismatch only when DuckDB does. Before, every I/O error, such as a missing folder or a locked file, was reported as one.
 
 - **Manifest `display_name` — removed literal `&`** (`"DuckDB Documentation & Database"` → `"DuckDB Documentation and Database"`). A literal `&` (ampersand) in `mcpb/manifest.json` `display_name` makes Claude Desktop 1.18286.0's tool-injection layer silently drop the **entire** server from every conversation — handshake + `tools/list` complete but no tool is injected, and nothing surfaces in any log. Root-caused and confirmed by single-variable intervention in the sibling che-ical-mcp (PsychQuant/che-ical-mcp#166); this server carried the same landmine (found via a cross-che-mcps sweep) but is not currently Desktop-installed, so it was pre-emptively fixed before it could impact users.
 

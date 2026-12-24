@@ -118,9 +118,9 @@ public struct ResultFormatter {
         }
 
         // Add row count info
-        if result.totalRowCount > result.rowCount {
+        if result.hasMoreRows {
             lines.append("")
-            lines.append("_Showing \(result.rowCount) of \(result.totalRowCount) rows_")
+            lines.append("_Showing the first \(result.rowCount) rows; there are more_")
         }
 
         return lines.joined(separator: "\n")

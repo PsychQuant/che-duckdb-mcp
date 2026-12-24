@@ -101,7 +101,7 @@ claude mcp add --scope user --transport stdio che-duckdb-mcp -- ~/bin/CheDuckDBM
 | 工具 | 功能 | 只讀 |
 |------|------|------|
 | `db_connect` | 連接資料庫（檔案或記憶體） | ✗ |
-| `db_query` | 執行 SELECT 查詢 | ✓ |
+| `db_query` | 執行一個只讀取的敘述 | ✓ |
 | `db_execute` | 執行 DDL/DML 語句 | ✗ |
 | `db_list_tables` | 列出所有表格和視圖 | ✓ |
 | `db_describe` | 描述表格結構或查詢結果 | ✓ |
@@ -173,10 +173,14 @@ id,name
 
 ## 安全考量
 
-1. **查詢驗證**：`db_query` 僅允許 SELECT、WITH、SHOW、DESCRIBE、EXPLAIN、PRAGMA
-2. **資源限制**：預設限制返回 1000 行
-3. **唯讀模式**：支援以唯讀模式開啟資料庫
-4. **本地存取**：僅支援本地檔案，不支援遠端連線
+1. **查詢工具只讀取**：`db_query` 與 `db_describe` 一次只執行一個敘述，而且只執行會讀取的敘述，與資料庫是否以唯讀模式開啟無關。判斷依據是 DuckDB 的 parser、唯讀交易與 DuckDB 對該敘述的執行計畫，不是搜尋文字。
+   - 可以執行：`SELECT`、`WITH`、`FROM`、`VALUES`、`SHOW`、`DESCRIBE`、`SUMMARIZE`、有 `IN` 清單的 `PIVOT`、對以上敘述的 `EXPLAIN`，以及這些 PRAGMA：`collations`、`database_list`、`database_size`、`metadata_info`、`platform`、`show`、`show_databases`、`show_tables`、`show_tables_expanded`、`table_info`、`user_agent`、`version`。可以讀取 CSV、Parquet 等檔案。
+   - 拒絕執行：一次多個敘述，以及任何會改動資料、設定、附加的資料庫、extension 或檔案的敘述，例如 `COPY … TO`、`EXPORT`、`ATTACH`、`SET`、`nextval`、`enable_logging()`。這些請用 `db_execute`。
+   - 以 `db_execute` 開啟的交易還沒結束時，`db_query` 在該交易內讀取；資料庫裡有 sequence 時，會要求先 `COMMIT` 或 `ROLLBACK`。
+2. **列數上限**：`db_query` 最多返回 `limit` 列（預設 1000），敘述自己有 `LIMIT` 時也一樣
+3. **唯讀模式**：`read_only: true` 時由 DuckDB 以唯讀方式開啟檔案，並拒絕 `db_execute`；檔案必須已經存在。記憶體資料庫沒有這種模式，`read_only: true` 只會拒絕 `db_execute`。
+4. **僅限本地檔案**：`db_connect` 只開啟本地檔案，不支援遠端連線
+5. **不是沙箱**：查詢可以讀取伺服器程序讀得到的任何檔案。以 `db_execute` 載入的 extension，其函式的副作用不在檢查範圍內。
 
 ---
 

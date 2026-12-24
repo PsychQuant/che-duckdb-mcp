@@ -39,6 +39,7 @@ Sources/CheDuckDBMCP/
 ├── Version.swift           # 版本常數
 ├── DatabaseManager/
 │   ├── DatabaseManager.swift   # DuckDB 連線、查詢、DDL/DML
+│   ├── ReadOnlyGuard.swift     # db_query、db_describe 的唯讀檢查
 │   └── ResultFormatter.swift   # JSON/Markdown/CSV 輸出
 └── DocsManager/
     ├── DocsManager.swift       # 文檔下載、快取管理
@@ -67,15 +68,17 @@ DuckDB 每個大版本更新 storage format，**不向後相容**。
 2. 更新 `Package.swift` 中的 revision hash
 3. 更新 `DatabaseManager.swift` 中的 `swiftBindingRevision` 常數
 4. `swift package resolve && swift build -c release`
-5. 測試 `db_connect` + `db_query` 確認可讀取目標檔案
-6. 同步 binary 到 `~/bin/`
-7. 更新 CHANGELOG.md
+5. 跑 `swift test`。`Every table function of the engine was reviewed` 失敗時，逐一查新函式有沒有副作用：有的加進 `ReadOnlyGuard.functionsWithSideEffects`，全部補進 `reviewed-table-functions.txt`
+6. 測試 `db_connect` + `db_query` 確認可讀取目標檔案
+7. 同步 binary 到 `~/bin/`
+8. 更新 CHANGELOG.md
 
 ## 開發
 
 ```bash
 swift build              # 開發版
 swift build -c release   # Release 版
+swift test               # 測試（只用暫存資料夾裡自己產生的資料）
 ```
 
 ## 部署
