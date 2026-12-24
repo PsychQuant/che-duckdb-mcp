@@ -12,6 +12,7 @@ struct StatementText {
     /// The parts of an `EXPLAIN`, or nil when the text is not one.
     static func explain(_ sql: String) -> (isAnalyze: Bool, options: String, explained: String)? {
         var text = StatementText(sql)
+        while text.take(";") {}
         guard text.take(word: ["explain"]) != nil else { return nil }
         let isAnalyze = text.take(word: ["analyze", "analyse"]) != nil
         let options = text.takeOptions() ?? ""
@@ -23,6 +24,7 @@ struct StatementText {
     /// has a form that is not known here.
     static func pragma(_ sql: String) -> (name: String?, argument: String)? {
         var text = StatementText(sql)
+        while text.take(";") {}
         guard text.take(word: ["pragma"]) != nil else { return nil }
         guard let name = text.takeWord() else { return (nil, "") }
         var argument = ""
@@ -127,9 +129,50 @@ struct StatementText {
         return nil
     }
 
-    /// Takes a text in apostrophes, or a name, which becomes such a text.
+    /// Takes a text between two marks of the form `$word$`, with the marks.
+    private mutating func takeDollarQuoted() -> String? {
+        let start = position
+        guard take("$") else { return nil }
+        let begin = position - 1
+        position += text[position...].prefix(while: Self.isWord).count
+        if position < text.count, text[position] == UInt8(ascii: "$") {
+            let mark = text[begin...position]
+            position += 1
+            while position < text.count {
+                if text[position...].starts(with: mark) {
+                    position += mark.count
+                    return String(decoding: text[begin..<position], as: UTF8.self)
+                }
+                position += 1
+            }
+        }
+        position = start
+        return nil
+    }
+
+    /// Takes a text as `E'…'`, in which a backslash changes the meaning of the character after it.
+    private mutating func takeEscaped() -> String? {
+        skipBlanks()
+        guard starts(with: "e'") || starts(with: "E'") else { return nil }
+        let begin = position
+        position += 2
+        while position < text.count {
+            switch text[position] {
+            case UInt8(ascii: "\\"): position += 2
+            case UInt8(ascii: "'"):
+                position += 1
+                if position < text.count, text[position] == UInt8(ascii: "'") { position += 1; continue }
+                return String(decoding: text[begin..<position], as: UTF8.self)
+            default: position += 1
+            }
+        }
+        position = begin
+        return nil
+    }
+
+    /// Takes a text, or a name, which becomes a text.
     private mutating func takeArgument() -> String? {
-        if let quoted = takeQuoted("'") { return quoted }
+        if let quoted = takeQuoted("'") ?? takeDollarQuoted() ?? takeEscaped() { return quoted }
         var parts: [String] = []
         repeat {
             guard let part = takeWord() ?? takeQuoted("\"") else { return nil }

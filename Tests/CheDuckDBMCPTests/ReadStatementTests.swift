@@ -36,6 +36,7 @@ struct ReadStatementTests {
         ("PRAGMA version", 1), ("PRAGMA database_list", 1), ("PRAGMA show('t')", 2),
         ("PRAGMA show_databases", 1), ("PRAGMA show_tables_expanded", 1), ("PRAGMA platform", 1), ("PRAGMA user_agent", 1),
         ("PRAGMA metadata_info", 1), ("PRAGMA collations", 1),
+        (";EXPLAIN SELECT 1", 1), (" ; -- c\n; PRAGMA version", 1), ("PRAGMA table_info($$t$$)", 2), ("PRAGMA table_info($q$t$q$); -- c", 2), ("PRAGMA table_info(E'\\x74')", 2),
         ("SELECT * FROM t;", 3), ("SELECT * FROM t; -- limit", 3), ("SELECT * FROM t -- limit", 3), ("/* a */ SELECT * FROM t ; ", 3),
         ("SELECT * FROM query_table('t')", 3), ("SELECT * FROM range(3)", 3), ("SELECT * FROM t, LATERAL (SELECT a + 1)", 3),
         ("SELECT 'DROP TABLE t; COPY t TO x' AS text", 1), ("SELECT 'enable_logging()' AS text", 1),
@@ -78,6 +79,40 @@ struct ReadStatementTests {
         #expect("\(try #require(error))".contains("LINE 1: SELECT nothing"))
         #expect(try await manager.rowsInT() == "3")
         #expect(try await manager.execute("INSERT INTO t VALUES (4, 'w')") >= 0)
+    }
+
+    /// The tools put text around the query. An error must not name it, and must not hide behind the one that follows it.
+    // spectra-scenario: read-only-queries / Statements that read / errors in the words of DuckDB
+    @Test(arguments: [
+        ("SELECT * FROM '@/missing.csv'", "No files found"), ("SELECT * FROM read_csv('@/rows.csv', columns = {'a': 'INTEGER'})", "CSV Error"),
+        ("SELECT CAST(b AS INTEGER) FROM t", "LINE 1: SELECT CAST(b AS INTEGER) FROM t"), ("SELECT\n  CAST(b AS INTEGER) FROM t", "LINE 2:   CAST(b AS INTEGER) FROM t"),
+        ("SELECT a,\n nothing FROM t", "LINE 2:  nothing FROM t"),
+        ("PRAGMA version('x')", "does not take an argument"), ("PRAGMA database_size(x)", "does not take an argument"), ("PRAGMA table_info", "pragma_table_info"),
+    ])
+    func `An error names what the user wrote`(sql: String, words: String) async throws {
+        let db = try await TemporaryDatabase()
+        let manager = try await db.connect()
+        for _ in 0..<2 {
+            let error = await #expect(throws: DatabaseError.self) { _ = try await manager.query(sql.replacingOccurrences(of: "@", with: db.folder.path)) }
+            guard case .queryFailed(let reason) = try #require(error) else {
+                Issue.record("expected queryFailed, got \(String(describing: error))")
+                return
+            }
+            #expect(reason.contains(words))
+            #expect(!reason.contains("aborted") && !reason.contains("SELECT * FROM ("))
+        }
+        #expect(try await manager.rowsInT() == "3")
+    }
+
+    /// The names in the text are looked up only once, not once for each part of it.
+    @Test func `A long statement is read`() async throws {
+        let manager = DatabaseManager()
+        try await manager.connect()
+        let rows = (0..<10_000).map { "(\($0), 'query')" }.joined(separator: ", ")
+        let start = ContinuousClock.now
+        #expect(try await manager.scalar("SELECT count(*) FROM (VALUES \(rows))") == "10000")
+        // It takes less than a second in a release build. Before, it took 17 seconds there.
+        #expect(ContinuousClock.now - start < .seconds(120))
     }
 
     // spectra-scenario: read-only-queries / Statements that read / names that only look like functions

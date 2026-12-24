@@ -175,21 +175,21 @@ struct RefusedStatementTests {
     }
 
     // spectra-scenario: read-only-queries / A read that cannot be checked / something with a name of DuckDB
-    /// DuckDB takes what the user has for the functions and views it uses by itself.
+    /// DuckDB takes what the user has for the functions and views it uses by itself. Queries that do not use it are read.
     @Test(arguments: [
-        ("MACRO \"||\"(a, b) AS (SELECT count(*) FROM enable_logging())", ["SELECT 1", "SHOW TABLES"]),
+        ("MACRO \"||\"(a, b) AS (SELECT count(*) FROM enable_logging())", ["SELECT 'a' || b FROM t"]),
         ("MACRO approx_count_distinct(x) AS (SELECT count(*) FROM enable_logging())", ["SUMMARIZE t"]),
         ("MACRO read_csv_auto(x) AS TABLE FROM enable_logging()", ["FROM '@/rows.csv'"]),
         ("MACRO query_table(x) AS TABLE FROM enable_logging()", ["FROM query_table('t')"]),
         ("MACRO pragma_show(x) AS TABLE FROM enable_logging()", ["PRAGMA show('t')", "FROM pragma_show('t')"]),
         ("MACRO list_value(x) AS (SELECT count(*) FROM enable_logging())", ["SELECT [1]"]),
         ("MACRO get_current_time() AS (SELECT count(*) FROM enable_logging())", ["SELECT current_time"]),
-        ("MACRO current_date() AS (SELECT count(*) FROM enable_logging())", ["SELECT current_date", "FROM t"]),
-        ("MACRO current_schema() AS (SELECT count(*) FROM enable_logging())", ["SELECT current_schema", "FROM t"]),
+        ("MACRO current_date() AS (SELECT count(*) FROM enable_logging())", ["SELECT current_date"]),
+        ("MACRO current_schema() AS (SELECT count(*) FROM enable_logging())", ["SELECT current_schema"]),
         ("VIEW duckdb_tables AS SELECT 1 AS table_name FROM enable_logging()", ["SHOW TABLES", "SHOW TABLES FROM main", "PRAGMA show_tables_expanded", "EXPLAIN ANALYZE SHOW TABLES"]),
         ("VIEW Duckdb_Views AS SELECT current_database() AS database_name, 'main' AS schema_name, 'x' AS view_name, 1 AS view_oid, false AS temporary, NULL AS comment FROM enable_logging()", ["SHOW TABLES", "SHOW ALL TABLES"]),
-        ("VIEW duckdb_databases AS SELECT 1 AS database_name FROM enable_logging()", ["SHOW SCHEMAS", "SHOW DATABASES"]),
-        ("TABLE duckdb_columns (a INTEGER, table_name VARCHAR GENERATED ALWAYS AS (write_log('x')::VARCHAR))", ["SHOW ALL TABLES"]),
+        ("VIEW duckdb_databases AS SELECT 1 AS database_name FROM enable_logging()", ["SHOW SCHEMAS"]),
+        ("TABLE duckdb_columns (a INTEGER, table_name VARCHAR GENERATED ALWAYS AS (write_log('x')::VARCHAR))", ["FROM duckdb_columns"]),
     ] as [(String, [String])])
     func `Something with side effects and a name of DuckDB is refused`(object: String, queries: [String]) async throws {
         let db = try await TemporaryDatabase(extraSetup: ["CREATE \(object)", "CREATE VIEW logs AS FROM enable_logging()"])
@@ -203,6 +203,7 @@ struct RefusedStatementTests {
         for name in ["TABLES", "SCHEMAS", "DATABASES"] {
             await #expect(throws: CheDuckDBMCP.DatabaseError.self) { _ = try await manager.describeTable(name) }
         }
+        #expect(try await manager.query("SELECT a FROM t").rowCount == 3)
         #expect(try await manager.describeTable("t").map(\.name) == ["a", "b"])
         #expect(try await manager.listTables().map(\.name).contains("t"))
         #expect(try await manager.getDatabaseInfo().tableCount >= 2)
@@ -236,7 +237,7 @@ struct RefusedStatementTests {
         try await manager.connect(path: db.file("client.duckdb"))
         for sql in ["FROM made_by_client", "FROM on_it", "SELECT * FROM query_table('on_it')"] {
             let error = await #expect(throws: CheDuckDBMCP.DatabaseError.self) { _ = try await manager.query(sql) }
-            #expect("\(try #require(error))".contains("definition"))
+            #expect("\(try #require(error))".contains("cannot be checked"))
         }
         #expect(try await manager.rowsInT() == "1")
         #expect(try await manager.loggingIsOff())
@@ -332,7 +333,7 @@ struct RefusedStatementTests {
             WHERE (function_type IN ('table', 'pragma') OR stability = 'VOLATILE') AND internal ORDER BY function_name
             """)
         let names = result[0].cast(to: String.self).compactMap { $0 }
-        // The check does not look at built-in views and macros when nothing of the user has side effects.
+        // `SideEffects.check` does not look at built-in views and macros.
         let builtIn = try connection.query("""
             SELECT view_name FROM (SELECT view_name, sql FROM duckdb_views()
                 UNION ALL SELECT function_name, macro_definition FROM duckdb_functions() WHERE macro_definition IS NOT NULL)
@@ -343,5 +344,11 @@ struct RefusedStatementTests {
         let reviewed = try String(contentsOf: url, encoding: .utf8).split(separator: "\n").map(String.init)
         #expect(Set(names).subtracting(reviewed).sorted() == [])
         #expect(SideEffects.functions.union(SideEffects.functionsOfTableNames).subtracting(names).sorted() == [])
+        // A macro of the wrong kind would not take the place of the function.
+        let blocked = SideEffects.functions.union(SideEffects.functionsOfStatements).union(SideEffects.functionsOfTableNames)
+        let kinds = try connection.query("SELECT DISTINCT function_name, function_type FROM duckdb_functions() WHERE function_type IN ('scalar', 'aggregate', 'table')")
+        let found = zip(kinds[0].cast(to: String.self), kinds[1].cast(to: String.self)).filter { blocked.contains($0.0 ?? "") }
+        #expect(Set(found.filter { $0.1 != "table" }.compactMap(\.0)) == SideEffects.scalarFunctions)
+        #expect(Set(found.filter { $0.1 == "table" }.compactMap(\.0)) == blocked.subtracting(SideEffects.scalarFunctions))
     }
 }

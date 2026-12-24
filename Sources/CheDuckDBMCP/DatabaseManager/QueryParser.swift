@@ -1,36 +1,28 @@
 import DuckDB
 import Foundation
 
-/// The name of a table, view, function or macro as a query writes it, with A-Z as a-z.
-struct QueryName: Hashable {
-    let name: String
-    /// Can also be the name of a database: DuckDB reads `x.t` both ways. Empty when the query does not say.
-    var schema = ""
-    var catalog = ""
-}
-
-/// What DuckDB's parser finds in a query.
-struct ParsedQuery {
-    var functions: Set<QueryName> = []
-    /// Tables and views, without the names that a common table expression of the query stands for.
-    var tables: Set<QueryName> = []
-    /// Named arguments of table functions.
-    var parameters: Set<String> = []
-}
-
 /// DuckDB's parser, which writes a query as JSON.
 ///
 /// It runs in a database of its own, because a macro in the user's database can stand in for every function and operator
 /// that is used here.
 enum QueryParser {
+    /// Names in a query, with A-Z as a-z.
+    struct Names {
+        /// Functions and macros, without their schema.
+        var functions: Set<String> = []
+        /// Those of the functions that are written with something in front of the name, as in `main.f()` or `a.f()`.
+        var functionsWithSchema: Set<String> = []
+        /// Tables, views and common table expressions, without their schema.
+        var tables: Set<String> = []
+        /// Named arguments of table functions, written as `name = value` or `name := value`.
+        var parameters: Set<String> = []
+    }
+
     private static let connection = Result {
         let configuration = Database.Configuration()
         try configuration.setValue("1", forKey: "threads")
         return try Database(store: .inMemory, configuration: configuration).connect()
     }
-
-    /// Nothing may be left out without a word: a name that is not seen is not checked.
-    private static let unknownForm = DatabaseError.queryNotAllowed("DuckDB's parser gave an answer of an unknown form. Use db_execute.")
 
     /// Whether the text is exactly one query. The parser refuses every other type of statement, and a query that changes
     /// data in a common table expression. Throws the parser's message when the text is not SQL.
@@ -50,129 +42,51 @@ enum QueryParser {
     }
 
     /// The names in each query, or nil for a text that DuckDB's parser cannot take apart.
-    static func parse(_ queries: [String]) throws -> [ParsedQuery?] {
+    static func names(in queries: [String]) throws -> [Names?] {
         let rows = try connection.get().textRows("""
-            SELECT query.key, part.id::VARCHAR, part.parent::VARCHAR, part.key::VARCHAR, json_extract_string(part.atom, '$')
-            FROM (SELECT key::VARCHAR AS key, json_serialize_sql(json_extract_string(value, '$')) AS parsed
-                    FROM json_each($1::VARCHAR)) AS query,
-                json_tree(query.parsed) AS part
-            WHERE part.type IN ('OBJECT', 'ARRAY') OR (part.type = 'VARCHAR' AND part.atom <> '""' AND part.key IN (
-                'function_name', 'schema', 'catalog', 'table_name', 'schema_name', 'catalog_name', 'alias', 'cte_name', 'key',
-                'value', '0'))
+            WITH query AS MATERIALIZED (
+                SELECT key::VARCHAR AS id, json_serialize_sql(json_extract_string(value, '$')) AS parsed FROM json_each($1::VARCHAR)
+            ), part AS MATERIALIZED (
+                SELECT query.id, part.parent, part.key::VARCHAR AS key, part.fullkey, json_extract_string(part.atom, '$') AS text
+                FROM query, json_tree(query.parsed) AS part
+                WHERE part.type = 'VARCHAR' AND part.atom <> '""' AND part.key IN ('function_name', 'schema', 'table_name', 'alias', '0')
+            )
+            SELECT id, 'query', NULL FROM query WHERE json_type(parsed, '$.statements[0].node') = 'OBJECT'
+            UNION SELECT id, key, text FROM part WHERE key IN ('function_name', 'table_name')
+            UNION SELECT id, 'with schema', max(text) FILTER (key = 'function_name') FROM part
+                WHERE key IN ('function_name', 'schema') GROUP BY id, parent HAVING count(DISTINCT key) = 2
+            UNION SELECT id, 'parameter', text FROM part
+                WHERE regexp_matches(fullkey, '\\.function\\.children\\[\\d+\\]\\.(alias|left\\.column_names\\[0\\])$')
             """, text: String(decoding: JSONEncoder().encode(queries), as: UTF8.self))
-        // The id of a part is its place in the JSON, so a part comes after the one it is in.
-        let parts = try rows.map { row in
-            guard let query = row[0].flatMap(Int.init), let id = row[1].flatMap(Int.init) else { throw Self.unknownForm }
-            return (query, id, parent: row[2].flatMap(Int.init), key: row[3] ?? "",
-                text: row[4].map(folded))
-        }.sorted { $0.1 < $1.1 }
-        var trees = queries.map { _ in ParseTree() }
-        for (query, id, parent, key, text) in parts {
-            guard trees[query].add(id: id, parent: parent, key: key, text: text) else { throw Self.unknownForm }
+        var names: [Names?] = queries.map { _ in nil }
+        for row in rows where row[1] == "query" { row[0].flatMap(Int.init).map { names[$0] = Names() } }
+        for row in rows {
+            guard let index = row[0].flatMap(Int.init), let text = row[2].map(folded) else { continue }
+            switch row[1] {
+            case "function_name": names[index]?.functions.insert(text)
+            case "with schema": names[index]?.functionsWithSchema.insert(text)
+            case "table_name": names[index]?.tables.insert(text)
+            default: names[index]?.parameters.insert(text)
+            }
         }
-        return zip(queries, trees).map { $0.isEmpty || !$1.isQuery ? nil : $1.query }
+        return names
+    }
+
+    /// The parts of the name of a table or view, or nil when the text is something else.
+    static func tableName(_ text: String) throws -> (catalog: String, schema: String, name: String)? {
+        guard (try? isOneQuery("TABLE \(text)")) == true else { return nil }
+        let row = try connection.get().textRows("""
+            SELECT json_extract_string(source, '$.catalog_name'), json_extract_string(source, '$.schema_name'),
+                json_extract_string(source, '$.table_name'), json_extract_string(source, '$.type')
+            FROM (SELECT json_extract(json_serialize_sql($1::VARCHAR), '$.statements[0].node.from_table') AS source)
+            """, text: "TABLE \(text)")[0]
+        guard row[3] == "BASE_TABLE", let name = row[2] else { return nil }
+        return (folded(row[0] ?? ""), folded(row[1] ?? ""), folded(name))
     }
 
     /// DuckDB compares names with A-Z as a-z and leaves other letters as they are.
     static func folded(_ text: String) -> String {
         String(decoding: text.utf8.map { (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains($0) ? $0 + 32 : $0 }, as: UTF8.self)
-    }
-}
-
-/// A query as the tree of objects, lists and texts that the parser writes.
-private struct ParseTree {
-    /// Empty texts are left out.
-    private struct Node {
-        let parent: Int?
-        let key: String
-        var texts: [String: String] = [:]
-        var children: [String: Int] = [:]
-    }
-
-    private var nodes: [Int: Node] = [:]
-    private var root: Int?
-
-    var isQuery: Bool { child(child(root, "statements"), "0") != nil }
-
-    /// Adds an object or list, or a text. False when the part it is in is not known.
-    mutating func add(id: Int, parent: Int?, key: String, text: String?) -> Bool {
-        if let parent, nodes[parent] == nil { return false }
-        if let text {
-            guard let parent else { return false }
-            nodes[parent]?.texts[key] = text
-        } else {
-            nodes[id] = Node(parent: parent, key: key)
-            if let parent { nodes[parent]?.children[key] = id } else { root = id }
-        }
-        return true
-    }
-
-    var query: ParsedQuery {
-        var query = ParsedQuery()
-        for (id, node) in nodes {
-            if let name = node.texts["function_name"] {
-                if SideEffects.functionsOfTableNames.contains(name), let table = tableNamed(byArgumentOf: node) {
-                    query.tables.insert(table)
-                } else {
-                    query.functions.insert(QueryName(name: name, schema: node.texts["schema"] ?? "", catalog: node.texts["catalog"] ?? ""))
-                }
-            }
-            if let name = node.texts["table_name"], !name.isEmpty {
-                let table = QueryName(name: name, schema: node.texts["schema_name"] ?? "", catalog: node.texts["catalog_name"] ?? "")
-                if !(table.schema.isEmpty && isCommonTableExpression(name, at: id)) { query.tables.insert(table) }
-            }
-            if let name = parameter(at: id) { query.parameters.insert(name) }
-        }
-        return query
-    }
-
-    private func child(_ id: Int?, _ key: String) -> Int? { id.flatMap { nodes[$0]?.children[key] } }
-
-    /// The table a function gets as its first argument, or nil when that is not written out as a plain text.
-    private func tableNamed(byArgumentOf node: Node) -> QueryName? {
-        guard let value = child(child(node.children["children"], "0"), "value"), let text = nodes[value]?.texts["value"],
-            text.utf8.allSatisfy({ $0 < 128 && $0 != UInt8(ascii: "\"") }) else { return nil }
-        let parts = text.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
-        switch parts.count {
-        case 1: return QueryName(name: parts[0])
-        case 2: return QueryName(name: parts[1], schema: parts[0])
-        case 3: return QueryName(name: parts[2], schema: parts[1], catalog: parts[0])
-        default: return nil
-        }
-    }
-
-    /// The parser has a named argument as a column (`name = value`) or as an alias (`name := value`).
-    private func parameter(at id: Int) -> String? {
-        guard let node = nodes[id] else { return nil }
-        func isArgument(_ id: Int?) -> Bool {
-            guard let list = id.flatMap({ nodes[$0]?.parent }), nodes[list]?.key == "children",
-                let function = nodes[list]?.parent else { return false }
-            return nodes[function]?.key == "function"
-        }
-        if let alias = node.texts["alias"], !alias.isEmpty, isArgument(id) { return alias }
-        if node.key == "left", isArgument(node.parent) { return child(id, "column_names").flatMap { nodes[$0]?.texts["0"] } }
-        return nil
-    }
-
-    /// Whether an unqualified name at this place is the one of a common table expression. Such an expression is known in
-    /// the query it belongs to and in the expressions after it, but not in itself, unless it is recursive.
-    private func isCommonTableExpression(_ name: String, at id: Int) -> Bool {
-        var place = id
-        /// The number of the expression this place is in, once a list of them has been passed.
-        var expression: Int?
-        while let parent = nodes[place]?.parent, let node = nodes[parent] {
-            let key = nodes[place]?.key ?? ""
-            if node.key == "map", nodes[node.parent ?? -1]?.key == "cte_map" { expression = Int(key) }
-            if node.texts["cte_name"] == name, key == "right" { return true }
-            if let list = child(node.children["cte_map"], "map") {
-                let end = key == "cte_map" ? expression ?? 0 : Int.max
-                if (nodes[list]?.children ?? [:]).contains(where: { nodes[$0.value]?.texts["key"] == name && (Int($0.key) ?? .max) < end }) {
-                    return true
-                }
-            }
-            place = parent
-        }
-        return false
     }
 }
 

@@ -1,18 +1,16 @@
 import DuckDB
 import Foundation
 
-/// Finds the functions with side effects a query leads to, by names.
+/// Keeps a query from calling functions with side effects.
 ///
-/// Every name DuckDB looks up while it plans or runs a query comes from one of three places, and each is covered:
-/// 1. The query. Its names are taken from DuckDB's parser.
-/// 2. The definitions of the views, macros and generated columns of the user that the query leads to. They are parsed too.
-/// 3. DuckDB itself, for operators, `SHOW TABLES`, `SUMMARIZE`, file names or its own macros. Those are names of its own
-///    functions and views, so the only danger is something of the user with the same name; then every query is refused.
+/// DuckDB decides what a name means, not this code: while the query runs, a temporary macro has the name of each of these
+/// functions. DuckDB looks for a name in the temporary schema first, so it finds the macro wherever the name comes from:
+/// the query, a view, another macro, a generated column, a name put together while the query runs, or DuckDB itself.
+/// The macro takes arguments that nobody passes, so DuckDB refuses the call while it plans, before any argument runs.
 ///
-/// DuckDB's plan is not used: it can differ from the one that runs later, by chance (`random()`), because a function sees
-/// the text it runs in (`current_query()`), or because the optimizer dropped a branch. And planning is not free of side
-/// effects: the arguments of table functions run then, so `range(nextval('s'))` moves the sequence before a read-only
-/// transaction refuses it.
+/// Two things pass by the macros. `findBypasses` finds them, and what uses them is refused:
+/// - a function that is named with its schema, as in `system.main.nextval('s')`;
+/// - a view whose definition DuckDB does not give, which could do that unseen.
 struct SideEffects {
     /// Functions of the pinned engine that change data, the engine, the session or files. When duckdb-swift is upgraded, a
     /// test fails until the functions that are new in the engine have been reviewed.
@@ -20,170 +18,185 @@ struct SideEffects {
         "enable_profiling", "disable_profiling", "enable_logging", "disable_logging", "truncate_duckdb_logs", "write_log",
         "checkpoint", "force_checkpoint", "setseed", "nextval",
     ]
-    /// Functions that run or plan a statement they get as a text, which can be put together while they run.
+    /// Functions that run or plan a statement they get as a text, in which a function can be named with its schema.
     static let functionsOfStatements: Set<String> = ["query", "json_execute_serialized_sql", "json_serialize_plan"]
-    /// Functions that read or plan the table or view whose name they get as a text.
+    /// Functions that read or plan the table or view whose name they get as a text. They matter only when there is a bypass.
     static let functionsOfTableNames: Set<String> = ["query_table", "pragma_show", "pragma_table_info"]
     /// Parameters of `read_csv` that keep rejected lines in temporary tables. These go away with the transaction, unless it
     /// is the user's.
     static let parametersForRejectedLines: Set<String> = ["store_rejects", "rejects_table", "rejects_scan"]
 
-    let connection: Connection
-    /// Whether the query runs in a transaction the user opened, which is not read-only.
-    let inUserTransaction: Bool
+    /// Those of all these functions that are not called in `FROM`. DuckDB keeps the two kinds apart, also for macros.
+    static let scalarFunctions: Set<String> = ["write_log", "setseed", "nextval", "json_serialize_plan"]
 
-    /// Throws when the query leads to a function with side effects.
+    private let connection: Connection
+    /// Whether the query runs in a transaction the user opened, which is not read-only.
+    private let inUserTransaction: Bool
+    /// The names of the views, macros and tables that lead past the macros, with the reason. A name counts in every schema.
+    private let bypasses: [String: String]
+
+    /// Reads the catalog, so it has to be made in the transaction in which it is used.
+    init(connection: Connection, inUserTransaction: Bool) throws {
+        self.connection = connection
+        self.inUserTransaction = inUserTransaction
+        bypasses = try Self.findBypasses(on: connection, inUserTransaction: inUserTransaction)
+    }
+
+    // MARK: - Macros in place of the functions
+
+    /// The first argument of the macros, by which their error is recognized.
+    private static let argument = "needs_db_execute"
+    private static let macroArguments = ([argument] + (2...9).map { "argument\($0)" }).joined(separator: ", ")
+
+    /// Runs `body` while the functions with side effects cannot be called.
+    func block<Result>(_ body: () throws -> Result) throws -> Result {
+        let names = Self.functions.union(Self.functionsOfStatements).union(bypasses.isEmpty ? [] : Self.functionsOfTableNames)
+        var macros = names.sorted().map { (name: "\"\($0)\"", isScalar: Self.scalarFunctions.contains($0)) }
+        if inUserTransaction {
+            // A macro of the user with such a name already takes the place of the function.
+            let own = Set(try connection.textRows("""
+                SELECT function_name, function_type FROM system.main.duckdb_functions() WHERE database_name = 'temp'
+                """).map { [QueryParser.folded($0[0] ?? ""), $0[1]] })
+            macros.removeAll { own.contains([String($0.name.dropFirst().dropLast()), $0.isScalar ? "macro" : "table_macro"]) }
+        }
+        try connection.execute(macros.map {
+            "CREATE OR REPLACE TEMP MACRO \($0.name)(\(Self.macroArguments)) AS \($0.isScalar ? "" : "TABLE SELECT ")NULL;"
+        }.joined())
+        defer {
+            // The other transactions are rolled back. After an error that ended the transaction this fails, and the macros
+            // go away with it.
+            if inUserTransaction {
+                try? connection.execute(macros.map { "DROP MACRO \($0.isScalar ? "" : "TABLE ")temp.main.\($0.name);" }.joined())
+            }
+        }
+        return try body()
+    }
+
+    /// The refusal when `message` is DuckDB's error for a call of one of the macros.
+    static func refusal(for message: String) -> DatabaseError? {
+        guard message.contains("(\(argument), "), let start = message.range(of: "Macro ", options: .literal) else { return nil }
+        let name = message[start.upperBound...].prefix { $0 != "(" }
+        return .queryNotAllowed("The statement leads to \(name)(), by itself or through a view, a macro or a generated column. "
+            + reason(for: String(name)))
+    }
+
+    private static func reason(for function: String) -> String {
+        if functionsOfStatements.contains(function) {
+            return "\(function)() gets its statement as a text, so it cannot be checked. Write the statement itself, or use db_execute."
+        }
+        if functionsOfTableNames.contains(function) {
+            return "\(function)() gets the name of its table as a text, and this database has something that cannot be checked. Name the table in FROM, or use db_execute."
+        }
+        return "\(function)() changes data, the session, the engine or its files. Use db_execute."
+    }
+
+    // MARK: - What passes by the macros
+
+    /// Throws when the query uses something that the macros cannot stop.
     func check(_ query: String) throws {
-        guard let parsed = try QueryParser.parse([query])[0] else {
+        let text = QueryParser.folded(query)
+        let names = Self.functions.union(Self.functionsOfStatements)
+        let parameters = inUserTransaction ? Self.parametersForRejectedLines : []
+        // Only DuckDB's parser decides. A text without any of the words is not worth parsing.
+        guard !bypasses.isEmpty || names.union(parameters).contains(where: { text.contains($0) }) else { return }
+        guard let parsed = try QueryParser.names(in: [query])[0] else {
             throw DatabaseError.queryNotAllowed("DuckDB's parser could not take the query apart. Use db_execute.")
         }
-        let refused = try refusedNames()
-        if let cause = refused.cause(in: parsed) {
-            throw DatabaseError.queryNotAllowed(cause.message)
+        if let function = parsed.functions.first(where: names.contains) {
+            throw DatabaseError.queryNotAllowed(Self.reason(for: function))
         }
-        guard !refused.objects.isEmpty else { return }
-        let ownNames = Set(try connection.textRows("""
+        if let parameter = parsed.parameters.first(where: parameters.contains) {
+            throw DatabaseError.queryNotAllowed("\(parameter) keeps a table, and the open transaction is not rolled back after the query. Use db_execute.")
+        }
+        guard !bypasses.isEmpty else { return }
+        if let name = parsed.tables.union(parsed.functions).first(where: { bypasses[$0] != nil }), let reason = bypasses[name] {
+            throw DatabaseError.queryNotAllowed("\(reason) Use db_execute.")
+        }
+        let ownNames = try connection.textRows("""
             SELECT function_name FROM system.main.duckdb_functions() WHERE database_name = 'system'
             UNION SELECT view_name FROM system.main.duckdb_views() WHERE database_name = 'system'
-            """).map { QueryParser.folded($0[0] ?? "") })
-        if let (name, objects) = refused.objects.first(where: { ownNames.contains($0.key) }) {
+            """).map { QueryParser.folded($0[0] ?? "") }
+        if let name = ownNames.first(where: { bypasses[$0] != nil }), let reason = bypasses[name] {
             throw DatabaseError.queryNotAllowed("""
                 DuckDB has a function or view of its own with the name \(name) and can use it in any statement, and it would \
-                take the one in this database. \(objects[0].cause.message)
+                take the one in this database. \(reason) Use db_execute.
                 """)
         }
     }
 
-    // MARK: - Names that are refused
+    private static func findBypasses(on connection: Connection, inUserTransaction: Bool) throws -> [String: String] {
+        let functions = Self.functions.union(functionsOfStatements)
+        let parameters = inUserTransaction ? parametersForRejectedLines : []
+        // Most databases have no such definition, and then nothing is parsed.
+        let withSchema = "\\.\\s*\"?(\(functions.sorted().joined(separator: "|")))"
+        let pattern = ([withSchema] + parameters.sorted()).joined(separator: "|")
+        guard try !definitions(on: connection, matching: pattern).isEmpty else { return [:] }
 
-    private struct Cause {
-        /// The function or parameter with side effects; nil when a definition cannot be read.
-        let function: String?
-        /// The view, macro or table that leads to it; nil when the query itself names it.
-        var through: String?
-
-        var message: String {
-            let lead = through.map { "\($0) can lead to \(function ?? "side effects"). " } ?? ""
-            switch function {
-            case let function? where functionsOfStatements.contains(function):
-                return lead + "\(function)() gets its statement as a text, so it cannot be checked. Write the statement itself, or use db_execute."
-            case let function? where functionsOfTableNames.contains(function):
-                return lead + "\(function)() gets the name of its table while it runs, and this database has a table or view that is refused. Write the name as a plain text, or name the table in FROM."
-            case let function?:
-                return lead + "\(function) changes data, the session, the engine or its files. Use db_execute."
-            case nil:
-                return lead + "DuckDB does not give the definition of a view that was created without SQL, so it cannot be checked. Create the view with CREATE VIEW, or use db_execute."
-            }
+        var found: [String: String] = [:]
+        func add(_ definition: Definition, _ reason: String) {
+            found[definition.name] = reason
+            // `ATTACH` can give a database a default table, which is read by the name of the database.
+            if !definition.isMacro { found[definition.database] = reason }
         }
-    }
-
-    private struct RefusedNames {
-        let searchPath: SearchPath
-        let parameters: Set<String>
-        /// Functions and macros of DuckDB.
-        var ownFunctions: [String: Cause]
-        /// Views, macros and tables of the user, by name.
-        var objects: [String: [(definition: Definition, cause: Cause)]] = [:]
-
-        /// Why the query, or the query of a definition, is refused.
-        func cause(in query: ParsedQuery, of definition: Definition? = nil) -> Cause? {
-            if let parameter = query.parameters.first(where: parameters.contains) { return Cause(function: parameter) }
-            if let own = query.functions.lazy.compactMap({ ownFunctions[$0.name] }).first { return own }
-            if definition?.isBuiltIn == true { return nil }
-            func find(_ names: Set<QueryName>, macros: Bool) -> Cause? {
-                names.lazy.compactMap { name in
-                    objects[name.name]?.first {
-                        $0.definition.isMacro == macros && searchPath.canReach($0.definition.place, by: name, inDefinition: definition != nil)
-                    }?.cause
-                }.first
-            }
-            // DuckDB reads `a.f()` as `f(a)` when there is no `f` in a schema `a`.
-            let functions = query.functions.union(query.functions.map { QueryName(name: $0.name) })
-            return find(functions, macros: true) ?? find(query.tables, macros: false)
-        }
-
-        mutating func add(_ definition: Definition, _ cause: Cause) {
-            let cause = Cause(function: cause.function, through: definition.name)
-            if definition.isBuiltIn {
-                ownFunctions[definition.name] = cause
+        let all = try definitions(on: connection, matching: nil)
+        var open: [(definition: Definition, uses: Set<String>)] = []
+        for (definition, names) in zip(all, try QueryParser.names(in: all.map { $0.query ?? "" })) {
+            if let function = names?.functionsWithSchema.first(where: functions.contains) {
+                add(definition, "The definition of \(definition.name) names \(function)() with its schema.")
+            } else if let parameter = names?.parameters.first(where: parameters.contains) {
+                add(definition, "\(definition.name) uses \(parameter), which keeps a table, and the open transaction is not rolled back after the query.")
+            } else if let names {
+                open.append((definition, names.tables.union(names.functions)))
             } else {
-                objects[definition.name, default: []].append((definition, cause))
-                if !definition.isMacro {
-                    for function in functionsOfTableNames { ownFunctions[function] = Cause(function: function) }
-                }
+                add(definition, "DuckDB does not give the definition of \(definition.name), so it cannot be checked.")
             }
         }
-    }
-
-    private func refusedNames() throws -> RefusedNames {
-        var refused = RefusedNames(
-            searchPath: try SearchPath(of: connection), parameters: inUserTransaction ? Self.parametersForRejectedLines : [],
-            ownFunctions: Dictionary(uniqueKeysWithValues: Self.functions.union(Self.functionsOfStatements).map { ($0, Cause(function: $0)) }))
-        var open = try definitions(builtIn: false)
-        /// Moves the definitions that lead to a refused name to `refused`, and returns whether there were any.
-        func move() throws -> Bool {
-            // Only the parser decides. A definition that does not contain a name anywhere is not worth parsing.
-            let names = (Array(refused.ownFunctions.keys) + refused.objects.keys + refused.parameters).map {
-                Data($0.replacingOccurrences(of: "\"", with: "\"\"", options: .literal).utf8)
-            }
-            let candidates = open.filter { definition in
-                guard let text = definition.query.map({ Data(QueryParser.folded($0).utf8) }) else { return true }
-                return names.contains { text.range(of: $0) != nil }
-            }
-            let queries = try QueryParser.parse(candidates.map { $0.query ?? "" })
-            var moved: Set<Int> = []
-            for (definition, query) in zip(candidates, queries) {
-                let cause = query.map { refused.cause(in: $0, of: definition) } ?? Cause(function: nil)
-                guard let cause else { continue }
-                refused.add(definition, cause)
-                moved.insert(definition.id)
-            }
-            open.removeAll { moved.contains($0.id) }
-            return !moved.isEmpty
+        // What uses one of them leads there too.
+        while let index = open.firstIndex(where: { !$0.uses.isDisjoint(with: found.keys) }) {
+            let (definition, uses) = open.remove(at: index)
+            if let reason = uses.lazy.compactMap({ found[$0] }).first { add(definition, reason) }
         }
-        // Most databases end here. DuckDB's own macros matter only when there is a table that its functions must not read.
-        guard try move() else { return refused }
-        open += try definitions(builtIn: true)
-        while try move() {}
-        return refused
+        return found
     }
 
     // MARK: - Definitions in the catalog
 
     private struct Definition {
-        let id: Int
-        let place: Place
+        let kind: String
+        /// The name, and the one of its database, with A-Z as a-z.
         let name: String
-        let isMacro: Bool
-        let isBuiltIn: Bool
+        let database: String
+        /// The definition as DuckDB gives it.
+        let sql: String
+
+        var isMacro: Bool { kind != "view" && kind != "table" }
+
         /// The definition as a query, or nil when DuckDB does not give it.
-        let query: String?
+        var query: String? {
+            switch kind {
+            case "view": SideEffects.queryOfView(sql)
+            case "table": "SELECT \(SideEffects.generatedColumns(ofTable: sql))"
+            case "macro": "SELECT \(sql)"
+            default: sql
+            }
+        }
     }
 
-    private func definitions(builtIn: Bool) throws -> [Definition] {
-        try connection.textRows("""
-            SELECT 'view', view_name, sql, database_name, schema_name FROM system.main.duckdb_views()
-            WHERE (database_name = 'system') = \(builtIn)
-            UNION ALL
-            SELECT 'table', table_name, sql, database_name, schema_name FROM system.main.duckdb_tables()
-            WHERE (database_name = 'system') = \(builtIn)
-            UNION ALL
-            SELECT function_type, function_name, macro_definition, database_name, schema_name FROM system.main.duckdb_functions()
-            WHERE function_type IN ('macro', 'table_macro') AND (database_name = 'system') = \(builtIn)
-            """).enumerated().compactMap { index, row in
-                let text = row[2] ?? ""
-                let query: String?
-                switch row[0] {
-                case "view": query = Self.queryOfView(text)
-                case "table":
-                    guard let expressions = Self.generatedColumns(ofTable: text) else { return nil }
-                    query = "SELECT \(expressions)"
-                case "macro": query = "SELECT \(text)"
-                default: query = text
-                }
-                return Definition(
-                    id: builtIn ? -1 - index : index, place: Place(database: row[3], schema: row[4]), name: QueryParser.folded(row[1] ?? ""),
-                    isMacro: row[0] != "view" && row[0] != "table", isBuiltIn: builtIn, query: query)
+    /// The views, macros and tables of the user that DuckDB does not give the SQL of or whose SQL matches `pattern`; all of
+    /// them without a pattern, except tables that have no generated columns.
+    private static func definitions(on connection: Connection, matching pattern: String?) throws -> [Definition] {
+        let condition = pattern.map { "sql IS NULL OR sql = '' OR system.main.regexp_matches(sql, '\($0)', 'i')" } ?? "true"
+        return try connection.textRows("""
+            SELECT kind, name, database_name, sql FROM (
+                SELECT 'view' AS kind, view_name AS name, database_name, sql
+                    FROM system.main.duckdb_views()
+                UNION ALL SELECT 'table', table_name, database_name, sql FROM system.main.duckdb_tables()
+                    WHERE system.main.contains(sql, ' GENERATED ALWAYS AS(')
+                UNION ALL SELECT function_type, function_name, database_name, macro_definition FROM system.main.duckdb_functions()
+                    WHERE function_type = 'macro' OR function_type = 'table_macro')
+            WHERE database_name <> 'system' AND (\(condition))
+            """).map {
+                Definition(kind: $0[0] ?? "", name: QueryParser.folded($0[1] ?? ""), database: QueryParser.folded($0[2] ?? ""), sql: $0[3] ?? "")
             }
     }
 
@@ -200,9 +213,9 @@ struct SideEffects {
         return nil
     }
 
-    /// The expressions of the generated columns in a `CREATE TABLE` as DuckDB writes it, separated by commas, or nil when
-    /// there are none. Its other expressions, such as `DEFAULT nextval('…')`, do not run when the table is read.
-    private static func generatedColumns(ofTable sql: String) -> String? {
+    /// The expressions of the generated columns in a `CREATE TABLE` as DuckDB writes it, separated by commas. Its other
+    /// expressions, such as `DEFAULT nextval('…')`, do not run when the table is read.
+    private static func generatedColumns(ofTable sql: String) -> String {
         let text = Array(sql.utf8), start = Array(" GENERATED ALWAYS AS(".utf8)
         var expressions: [String] = []
         var quote: UInt8?
@@ -224,51 +237,6 @@ struct SideEffects {
                 depth -= 1
             }
         }
-        return expressions.isEmpty ? nil : expressions.joined(separator: ", ")
+        return expressions.joined(separator: ", ")
     }
-}
-
-/// A schema of a database.
-struct Place: Hashable {
-    let database: String
-    let schema: String
-
-    init(database: String?, schema: String?) {
-        self.database = QueryParser.folded(database ?? "")
-        self.schema = QueryParser.folded(schema ?? "")
-    }
-}
-
-/// Where DuckDB looks for a name without a schema.
-struct SearchPath {
-    let current: Place
-    /// The setting as a text; the names in it are not taken apart, only looked for.
-    private let setting: String
-
-    init(of connection: Connection) throws {
-        let row = try connection.textRows("""
-            SELECT system.main.current_database()::VARCHAR, system.main.current_schema()::VARCHAR,
-                (SELECT value::VARCHAR FROM system.main.duckdb_settings() WHERE name = 'search_path')
-            """)[0]
-        current = Place(database: row[0], schema: row[1])
-        setting = QueryParser.folded(row[2] ?? "").replacingOccurrences(of: "\"\"", with: "\"", options: .literal)
-    }
-
-    /// Whether `name` can mean something in `place`. When it is not certain, the answer is yes, as for a name without a
-    /// schema in a definition: DuckDB looks for it in the schema of the definition, or of the one that uses it.
-    func canReach(_ place: Place, by name: QueryName, inDefinition: Bool = false) -> Bool {
-        if !name.catalog.isEmpty { return name.catalog == place.database && name.schema == place.schema }
-        if !name.schema.isEmpty { return name.schema == place.schema || name.schema == place.database }
-        return inDefinition || ((["temp", current.database].contains(place.database) || isInSetting(place.database))
-            && (["main", current.schema].contains(place.schema) || isInSetting(place.schema)))
-    }
-
-    /// How early DuckDB looks in a place that it can reach by a name without a schema.
-    func rank(_ place: Place) -> Int {
-        if place.database == "temp" { return 0 }
-        if place == current { return 1 }
-        return isInSetting(place.schema) ? 2 : 3
-    }
-
-    private func isInSetting(_ name: String) -> Bool { setting.range(of: name, options: .literal) != nil }
 }

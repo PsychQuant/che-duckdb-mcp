@@ -178,7 +178,8 @@ public actor DatabaseManager {
     }
 
     /// DuckDB has already refused the statement; this only words the refusal for the user of the tools.
-    private static func readError(_ message: String) -> DatabaseError {
+    static func readError(_ message: String) -> DatabaseError {
+        if let refusal = SideEffects.refusal(for: message) { return refusal }
         if message.contains("read-only mode") {
             return .queryNotAllowed("The statement changes data. Use db_execute. (DuckDB: \(message))")
         }
@@ -282,7 +283,7 @@ public actor DatabaseManager {
     /// - Returns: Column information for the result
     public func describeQuery(_ query: String) async throws -> [ColumnInfo] {
         do {
-            return try describe("DESCRIBE (\n\(StatementText.withoutTerminator(query))\n)")
+            return try describe("DESCRIBE (\n\(StatementText.withoutTerminator(query))\n)", lineOffset: 1)
         } catch let error as DatabaseError {
             // A comment after the semicolon does not fit into the parentheses. Without them a name is a table, not a query.
             guard (try? QueryParser.isOneQuery(query)) == true, let columns = try? describe("DESCRIBE \(query)") else { throw error }
@@ -290,9 +291,9 @@ public actor DatabaseManager {
         }
     }
 
-    private func describe(_ sql: String) throws -> [ColumnInfo] {
+    private func describe(_ sql: String, lineOffset: Int = 0) throws -> [ColumnInfo] {
         try read { session in
-            let result = try session.read(sql)
+            let result = try session.read(sql, lineOffset: lineOffset)
             // `DESCRIBE TABLES` lists tables and has other columns.
             guard result.columnCount >= 3, result[0].name == "column_name" else {
                 throw DatabaseError.invalidParameter("Not the name of a table or a query")

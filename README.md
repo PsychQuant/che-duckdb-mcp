@@ -173,18 +173,20 @@ id,name
 
 ## Security Considerations
 
-1. **Query tools only read**: `db_query` and `db_describe` run one statement, and only if it reads, whether or not the database was opened read-only. DuckDB's parser says what the text is and which functions, tables, views and macros it names, also in the definitions of those, and the statement runs in a read-only transaction that is rolled back, unless a transaction opened with `db_execute` has not ended.
+1. **Query tools only read**: `db_query` and `db_describe` run one statement, and only if it reads, whether or not the database was opened read-only. DuckDB's parser says whether the text is one query. It runs in a read-only transaction that is rolled back, unless a transaction opened with `db_execute` has not ended. Temporary macros stand in for the functions with side effects while it runs, so DuckDB itself refuses them, also when a view, a macro or a generated column calls them.
    - Allowed: `SELECT`, `WITH`, `FROM`, `VALUES`, `SHOW`, `DESCRIBE`, `SUMMARIZE`, `PIVOT` with an `IN` list, `EXPLAIN` of one of these, and the PRAGMAs `collations`, `database_list`, `database_size`, `metadata_info`, `platform`, `show`, `show_databases`, `show_tables`, `show_tables_expanded`, `table_info`, `user_agent` and `version`. Reading CSV, Parquet and other files works.
    - Refused: several statements in one call, and everything that changes data, settings, attached databases, extensions or files, such as `COPY … TO`, `EXPORT`, `ATTACH`, `SET`, `nextval` or `enable_logging()`, also through a view or a macro. Use `db_execute` for those.
-   - Refused although they may only read, because the check decides by names before the statement runs:
+   - Refused although they may only read:
      - `query('…')`, `json_serialize_plan('…')` and `json_execute_serialized_sql(…)`, which get a statement as a text;
      - a `PIVOT` without `IN`, PRAGMAs other than those above, and a text with a NUL character;
-     - `DESCRIBE`, `SHOW`, `SUMMARIZE` or `EXPLAIN` of something refused, and other columns of a table with a refused generated column (`db_describe` gives the columns of such a view or table by its name);
+     - `DESCRIBE`, `SHOW`, `SUMMARIZE` or `EXPLAIN` of something refused, and a statement in which something refused is planned but would not run (`db_describe` gives the columns of a refused view or table by its name);
+     - a macro with the name of a function that has a side effect;
      - views that another client created without SQL;
-     - in a database with a refused view or table: `query_table()` with a name that is not written out, and built-in macros that use it, such as `histogram()`;
-     - every statement, when something refused has the name of one of DuckDB's own functions or views, because DuckDB can use it in any statement; and a macro with the name of a function that has a side effect;
-     - a name without a schema, when something refused has it in any schema DuckDB looks in (in the definition of a view, a macro or a generated column: in any schema); the same for `x.f()`, which DuckDB can also read as `f(x)`;
      - the parameters of `read_csv` for rejected lines, in a transaction opened with `db_execute`.
+   - If a definition in the database names a function with side effects with its schema, such as `system.main.nextval('s')`, or if there is a view without SQL, these are refused too:
+     - everything that has the name of that view, macro or table in any schema, or the name of the database such a view or table is in, and everything that uses it;
+     - `query_table()`, `pragma_show()`, `pragma_table_info()`, `PRAGMA show`, `PRAGMA table_info`, and built-in macros that use them, such as `histogram()`;
+     - every statement, if DuckDB has a function or view of its own with that name, because DuckDB can use it in any statement.
    - Tables that `read_csv(…, store_rejects = true)` fills are gone after the call. To keep them, run the statement with `db_execute`.
    - While a transaction opened with `db_execute` has not ended, `db_query` reads inside it.
 2. **Row limit**: `db_query` returns at most `limit` rows (default 1000), also when the statement has a `LIMIT` of its own. When two columns have the same name, DuckDB can add a suffix to the second (`a`, `a_1`).

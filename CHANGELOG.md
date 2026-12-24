@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- **`db_query` and `db_describe` only read** (PsychQuant/che-duckdb-mcp#3). Both could drop tables and write files, for example with `SELECT 1 LIMIT 1; DROP TABLE a`. They now run one statement, and only if DuckDB's parser finds that it is a query that names nothing with side effects, also in the definitions of views, macros and generated columns. It runs in a read-only transaction that is rolled back, unless a transaction opened with `db_execute` has not ended. This does not depend on `read_only`.
+- **`db_query` and `db_describe` only read** (PsychQuant/che-duckdb-mcp#3). Both could drop tables and write files, for example with `SELECT 1 LIMIT 1; DROP TABLE a`. They now run one statement, and only if DuckDB's parser finds that it is a query. It runs in a read-only transaction that is rolled back, unless a transaction opened with `db_execute` has not ended, and functions with side effects are refused while it runs, also when a view, a macro or a generated column calls them. This does not depend on `read_only`.
 - **`db_connect` with `read_only: true` opens the file in DuckDB's read-only mode**. Before, only `db_execute` looked at the flag. The file must now exist; before, a missing file was created.
 
 ### Changed

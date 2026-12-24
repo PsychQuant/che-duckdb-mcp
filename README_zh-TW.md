@@ -173,18 +173,20 @@ id,name
 
 ## 安全考量
 
-1. **查詢工具只讀取**：`db_query` 與 `db_describe` 一次只執行一個敘述，而且只執行會讀取的敘述，與資料庫是否以唯讀模式開啟無關。由 DuckDB 的 parser 判斷這段文字是什麼敘述、用到哪些函式、資料表、檢視表與巨集（包含它們的定義裡用到的），並在唯讀交易裡執行，執行完 rollback；以 `db_execute` 開啟的交易還沒結束時除外。
+1. **查詢工具只讀取**：`db_query` 與 `db_describe` 一次只執行一個敘述，而且只執行會讀取的敘述，與資料庫是否以唯讀模式開啟無關。由 DuckDB 的 parser 判斷這段文字是不是一個查詢，並在唯讀交易裡執行，執行完 rollback；以 `db_execute` 開啟的交易還沒結束時除外。執行期間，有副作用的函式都由同名的暫時巨集擋住，所以是 DuckDB 自己拒絕呼叫，經由檢視表、巨集或產生欄位呼叫也一樣。
    - 可以執行：`SELECT`、`WITH`、`FROM`、`VALUES`、`SHOW`、`DESCRIBE`、`SUMMARIZE`、有 `IN` 清單的 `PIVOT`、對以上敘述的 `EXPLAIN`，以及這些 PRAGMA：`collations`、`database_list`、`database_size`、`metadata_info`、`platform`、`show`、`show_databases`、`show_tables`、`show_tables_expanded`、`table_info`、`user_agent`、`version`。可以讀取 CSV、Parquet 等檔案。
    - 拒絕執行：一次多個敘述，以及任何會改動資料、設定、附加的資料庫、extension 或檔案的敘述，例如 `COPY … TO`、`EXPORT`、`ATTACH`、`SET`、`nextval`、`enable_logging()`，經由檢視表或巨集呼叫也一樣。這些請用 `db_execute`。
-   - 可能只是讀取，但檢查在執行前依名稱判斷，所以也拒絕：
+   - 可能只是讀取，但也拒絕：
      - `query('…')`、`json_serialize_plan('…')`、`json_execute_serialized_sql(…)`，它們以文字收到敘述；
      - 沒有 `IN` 清單的 `PIVOT`、上面沒有列出的 PRAGMA、含 NUL 字元的文字；
-     - 對會被拒絕的對象下 `DESCRIBE`、`SHOW`、`SUMMARIZE` 或 `EXPLAIN`，以及產生欄位會被拒絕的資料表的其他欄位（把檢視表或資料表的名稱交給 `db_describe` 仍可看到欄位）；
+     - 對會被拒絕的對象下 `DESCRIBE`、`SHOW`、`SUMMARIZE` 或 `EXPLAIN`，以及 DuckDB 規劃時用到、但實際上不會執行到被拒絕對象的敘述（把檢視表或資料表的名稱交給 `db_describe` 仍可看到欄位）；
+     - 與有副作用的函式同名的巨集；
      - 其他 client 不經 SQL 建立的檢視表；
-     - 資料庫裡有會被拒絕的檢視表或資料表時：名稱不是直接寫出來的 `query_table()`，以及用到它的內建巨集，例如 `histogram()`；
-     - 會被拒絕的對象與 DuckDB 自己的函式或檢視表同名時，所有敘述都拒絕，因為 DuckDB 在任何敘述裡都可能用到它；與有副作用的函式同名的巨集也拒絕；
-     - 沒有寫 schema 的名稱，而 DuckDB 會找的任一個 schema 裡有同名、會被拒絕的對象（在檢視表、巨集或產生欄位的定義裡：任一個 schema）；`x.f()` 也一樣，DuckDB 可能把它讀成 `f(x)`；
      - 以 `db_execute` 開啟的交易裡，`read_csv` 用來保留錯誤列的參數。
+   - 資料庫裡有定義把有副作用的函式連同 schema 寫出來（例如 `system.main.nextval('s')`），或有不經 SQL 建立的檢視表時，另外拒絕：
+     - 任何 schema 裡與那個檢視表、巨集或資料表同名的對象、與那個檢視表或資料表所在資料庫同名的對象，以及用到它們的對象；
+     - `query_table()`、`pragma_show()`、`pragma_table_info()`、`PRAGMA show`、`PRAGMA table_info`，以及用到它們的內建巨集，例如 `histogram()`；
+     - 那個名稱與 DuckDB 自己的函式或檢視表相同時，所有敘述都拒絕，因為 DuckDB 在任何敘述裡都可能用到它。
    - `read_csv(…, store_rejects = true)` 寫入的資料表在呼叫結束後不會留下；要保留請用 `db_execute` 執行。
    - 以 `db_execute` 開啟的交易還沒結束時，`db_query` 在該交易內讀取。
 2. **列數上限**：`db_query` 最多返回 `limit` 列（預設 1000），敘述自己有 `LIMIT` 時也一樣。兩個欄位同名時，DuckDB 可能替第二個加上後綴（`a`、`a_1`）。
