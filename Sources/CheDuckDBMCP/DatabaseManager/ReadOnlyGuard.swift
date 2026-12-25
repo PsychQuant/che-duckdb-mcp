@@ -69,36 +69,51 @@ struct ReadOnlyGuard {
 
     // MARK: - Checking
 
-    /// Runs one statement that only reads and returns at most `maxRows` rows if DuckDB can apply that limit to it.
+    /// Runs one statement that only reads and whose columns are all text, such as a `DESCRIBE`. The binding of DuckDB does not
+    /// know every type, and ends the process when it is asked for the type of such a column.
     /// - Parameter lineOffset: How many lines the caller has put before the text of the user, or nil when the text was put
     ///   together from parts of it. An error then does not show a line.
-    func read(_ sql: String, maxRows: Int? = nil, lineOffset: Int? = 0) throws -> ResultSet {
+    func read(_ sql: String, lineOffset: Int?) throws -> ResultSet {
+        guard try QueryParser.isOneQuery(sql) else { throw Self.notAQuery }
+        try sideEffects.check(sql)
+        return try Self.namingLines(lineOffset) { try prepare(sql).execute() }
+    }
+
+    /// Runs one statement that only reads and returns at most `maxRows` rows if DuckDB can apply that limit to it.
+    /// - Returns: The rows with every value as DuckDB writes it as a text. When `hasTypes`, the second half of the columns has
+    ///   the types of those in the first half, in every row.
+    func readAsText(_ sql: String, maxRows: Int?, lineOffset: Int? = 0) throws -> (result: ResultSet, hasTypes: Bool) {
         if let query = try Self.queryForPragma(sql) {
-            return try read(query, maxRows: maxRows, lineOffset: nil)
+            return try readAsText(query, maxRows: maxRows, lineOffset: nil)
         }
         guard try QueryParser.isOneQuery(sql) else {
             let explain = try checkedExplain(sql)
-            return try Self.namingLines(nil) { try prepare(explain).execute() }
+            return (try Self.namingLines(nil) { try prepare(explain).execute() }, false)
         }
         try sideEffects.check(sql)
-        guard let maxRows else { return try Self.namingLines(lineOffset) { try prepare(sql).execute() } }
-        // Safe only because the text is known to be one query: parentheses cannot turn it into something else.
-        // It does not fit into them when a comment follows its semicolon.
-        let limited = "SELECT * FROM (\n\(StatementText.withoutTerminator(sql))\n) LIMIT \(maxRows)"
-        guard (try? QueryParser.isOneQuery(limited)) == true else {
-            return try Self.namingLines(lineOffset) { try prepare(sql).execute() }
+        let query = try Self.asText(sql, maxRows: maxRows)
+        return (try Self.namingLines(lineOffset.map { $0 + 1 }) { try prepare(query).execute() }, true)
+    }
+
+    /// The query that has the values of `sql` as texts and then the types of its columns.
+    private static func asText(_ sql: String, maxRows: Int?) throws -> String {
+        func around(_ query: String) -> String {
+            """
+            SELECT COLUMNS(*)::VARCHAR, system.main.typeof(COLUMNS(*)) FROM (
+            \(query)
+            )\(maxRows.map { " LIMIT \($0)" } ?? "")
+            """
         }
-        let offsetInLimited = lineOffset.map { $0 + 1 }
-        let statement: PreparedStatement
+        // Parentheses cannot turn a text into something else that is one query by itself, and the parser is asked again.
+        let query = around(StatementText.withoutTerminator(sql))
         do {
-            statement = try prepare(limited)
+            guard try QueryParser.isOneQuery(query) else { throw notAQuery }
+            return query
         } catch {
-            // DuckDB can take the text by itself although it refuses it in parentheses. If not, the first error is the one
-            // to report: after some errors every other statement only fails because the transaction has ended.
-            guard let own = try? prepare(sql) else { return try Self.namingLines(offsetInLimited) { throw error } }
-            return try Self.namingLines(lineOffset) { try own.execute() }
+            // It does not fit into parentheses when a comment follows its semicolon.
+            guard let query = QueryParser.withoutSemicolons(sql).map(around), (try? QueryParser.isOneQuery(query)) == true else { throw error }
+            return query
         }
-        return try Self.namingLines(offsetInLimited) { try statement.execute() }
     }
 
     /// Runs `body` and corrects the line that DuckDB's error shows, when `offset` lines stand before the text of the user.

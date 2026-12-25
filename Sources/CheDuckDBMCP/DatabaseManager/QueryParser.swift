@@ -25,6 +25,13 @@ enum QueryParser {
     /// Whether the text is exactly one query. The parser refuses every other type of statement, and a query that changes
     /// data in a common table expression. Throws the parser's message when the text is not SQL.
     static func isOneQuery(_ sql: String) throws -> Bool {
+        guard let count = try numberOfQueries(in: sql) else { return false }
+        if count == 0 { throw DatabaseError.queryFailed("No statement in the text") }
+        return count == 1
+    }
+
+    /// The number of queries in the text, or nil when something in it is not a query.
+    private static func numberOfQueries(in sql: String) throws -> Int? {
         // DuckDB reads a statement only up to this character.
         guard !sql.utf8.contains(0) else { throw DatabaseError.queryFailed("The text contains a NUL character") }
         let answer = try connection.get().textRows("""
@@ -35,8 +42,29 @@ enum QueryParser {
         if let type = answer[1], ["parser", "syntax"].contains(type) {
             throw DatabaseError.queryFailed("Parser Error: \(answer[2] ?? "")")
         }
-        if answer[0] == "0" { throw DatabaseError.queryFailed("No statement in the text") }
-        return answer[0] == "1"
+        return answer[0].flatMap(Int.init)
+    }
+
+    /// The query in a text that `isOneQuery`, without the semicolons before and after it and without what follows, so that
+    /// it can stand in parentheses. Its lines stay where they are. Nil when there is nothing to leave out.
+    static func withoutSemicolons(_ sql: String) -> String? {
+        func numberOfQueries(_ text: ArraySlice<UInt8>) -> Int? {
+            (try? self.numberOfQueries(in: String(decoding: text, as: UTF8.self))) ?? nil
+        }
+        var text = Array(sql.utf8)
+        var changed = false
+        // A semicolon in a text or in a comment between `/*` and `*/` leaves something before it that is not SQL. After `--`
+        // it does no harm to cut there, because only what is outside of the query can follow.
+        for index in text.indices where text[index] == UInt8(ascii: ";") {
+            switch numberOfQueries(text[..<index]) {
+            case 0:
+                text[index] = UInt8(ascii: " ")
+                changed = true
+            case 1 where numberOfQueries(text[(index + 1)...]) == 0: return String(decoding: text[..<index], as: UTF8.self)
+            default: continue
+            }
+        }
+        return changed ? String(decoding: text, as: UTF8.self) : nil
     }
 
     /// The names in each query, or nil for a text that DuckDB's parser cannot take apart.
