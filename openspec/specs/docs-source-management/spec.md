@@ -16,6 +16,10 @@ Each source SHALL be stored in a separate cache file and parsed independently.
 
 The server SHALL answer requests while this runs, and also when it fails: the database tools do not need the documentation. A documentation tool SHALL wait for it. When neither source could be had, the next call of a documentation tool, including `refresh_docs`, SHALL try again, and when that fails too the tool SHALL return an error that says that the documentation has not been downloaded. `get_doc_info` SHALL then return `isLoaded` as false instead of an error.
 
+There SHALL be only one loading at a time, and it SHALL change what the tools use only when it has ended, in one step. `refresh_docs` SHALL wait for a loading that runs, and SHALL then download both documents again whether they changed or not, without using the cache. A document that cannot be had SHALL stay as it was loaded before. When that is so for both, `refresh_docs` SHALL return an error that says that the download failed and that what was loaded before is still used.
+
+A document that was downloaded and cannot be written to the cache SHALL be used all the same, with a warning.
+
 #### Scenario: Both sources loaded successfully
 
 - **WHEN** the MCP server starts and both URLs are reachable
@@ -62,6 +66,35 @@ The server SHALL answer requests while this runs, and also when it fails: the da
 - **GIVEN** no network, a cached `duckdb-docs.md` and a `cache-meta.json` that is not JSON
 - **WHEN** `search_docs` is called
 - **THEN** it searches the cached document
+
+#### Scenario: Documentation is downloaded again
+
+- **WHEN** `refresh_docs` is called
+- **THEN** both documents are downloaded again, and the documentation tools use the new ones
+
+##### Example: while it is loading
+
+- **GIVEN** a server whose first download has no answer yet
+- **WHEN** `refresh_docs` is called, and then both documents change and the network answers
+- **THEN** the documents are downloaded once more after the first download has ended, and `get_doc_info`, the sections and the search have both new documents
+
+##### Example: it changed, and then the network is gone
+
+- **GIVEN** a server with loaded documentation, with its cache or with the cache removed
+- **WHEN** both documents change and `refresh_docs` is called, and then the network goes away and it is called again
+- **THEN** the first call gets the new documents; the second returns the error, and `get_doc_info` and the sections stay the same
+
+#### Scenario: The cache cannot be written
+
+- **WHEN** a document is downloaded and the cache folder cannot be made, or the cached file cannot be replaced
+- **THEN** the documentation tools SHALL use it, and the system SHALL log a warning
+- **AND** the metadata SHALL still belong to the file that is there, so that the next start gets the new document
+
+##### Example: a cached file that cannot be replaced
+
+- **GIVEN** a cache of both documents whose `llms.txt` is locked
+- **WHEN** both documents change and the server starts, and then the file is unlocked and the server starts again
+- **THEN** both starts have both new documents
 
 ---
 ### Requirement: Conditional HTTP caching with ETag and Last-Modified
@@ -287,7 +320,7 @@ The system SHALL persist cache metadata (ETag, Last-Modified, download timestamp
 
 - **WHEN** the MCP server starts and cached files exist
 - **THEN** the system SHALL read `cache-meta.json` to determine whether conditional HTTP requests are needed
-- **AND** when the file cannot be read, the system SHALL log a warning and go on without it
+- **AND** when the file is there and cannot be opened or understood, the system SHALL log a warning and go on without it
 
 ---
 ### Requirement: Documentation source identification in results
