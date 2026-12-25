@@ -3,6 +3,9 @@ import DuckDB
 
 /// Manages DuckDB database connections and query execution
 public actor DatabaseManager {
+    private let thread = DatabaseThread()
+    public nonisolated var unownedExecutor: UnownedSerialExecutor { thread.asUnownedSerialExecutor() }
+
     /// Current database instance
     private var database: Database?
 
