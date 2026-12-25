@@ -7,7 +7,7 @@ struct DeepStatementTests {
     enum Shape: CaseIterable {
         case sum
         case chain
-        /// Computed for each row of `many`, so on the threads of DuckDB too.
+        /// Computed for each row of `many`; threads of DuckDB can take part.
         case calls
 
         func sql(_ depth: Int) -> String {
@@ -76,7 +76,8 @@ struct DeepStatementTests {
     }
 
     // spectra-scenario: statement-depth / A deep statement / in a file that was not closed
-    /// DuckDB reads the definitions when it opens the file, and releases them by recursion too when it closes it.
+    /// DuckDB reads the definitions when it opens the file, and releases them by recursion too when it closes it. A query here
+    /// could end on a thread of DuckDB, whose stack is too small for this definition.
     @Test func `A file with a deep definition can be opened and closed after the server was ended`() async throws {
         let db = try await TemporaryDatabase()
         let manager = try await db.connect()
@@ -85,8 +86,14 @@ struct DeepStatementTests {
         for end in ["", ".wal"] { try FileManager.default.copyItem(atPath: db.path + end, toPath: db.file("copy.duckdb") + end) }
 
         try await manager.connect(path: db.file("copy.duckdb"))
-        #expect(try await manager.scalar("SELECT 42") == "42")
+        #expect(await manager.isConnected())
         await manager.disconnect()
         #expect(await manager.isConnected() == false)
+    }
+
+    /// No system gives a thread this stack.
+    @Test func `Without a new thread the work is done all the same`() throws {
+        #expect(try LargeStack.run(stackSize: 1 << 60) { pthread_main_np() + 42 } == pthread_main_np() + 42)
+        #expect(throws: DatabaseError.self) { try LargeStack.run(stackSize: 1 << 60) { throw DatabaseError.notConnected } }
     }
 }
