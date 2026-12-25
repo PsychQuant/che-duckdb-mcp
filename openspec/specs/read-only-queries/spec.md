@@ -285,7 +285,7 @@ Some statements can lead past the check, so `db_query` SHALL refuse the followin
 - A `PRAGMA` that is not one of `collations`, `database_list`, `database_size`, `metadata_info`, `platform`, `show`, `show_databases`, `show_tables`, `show_tables_expanded`, `table_info`, `user_agent` and `version`.
 - A text with a NUL character.
 
-`db_describe` SHALL refuse the same statements as `query`, and those that DuckDB's `DESCRIBE` does not accept in parentheses, such as `EXPLAIN` and `PRAGMA`. It SHALL give the columns of a table or view that is refused in a query too, from DuckDB's catalog and without planning it, but only for the whole name `database.schema.name`. For a shorter name of something refused it SHALL fail with a message that asks for the whole name, and SHALL show no columns: what a short name means is not worked out here. The names of other tables and views can be short.
+`db_describe` SHALL refuse the same statements as `query`, and those that DuckDB's `DESCRIBE` does not accept in parentheses, such as `EXPLAIN` and `PRAGMA`. It SHALL give the columns of a table or view that is refused in a query too, from DuckDB's catalog and without planning it, but only for the whole name `database.schema.name`. For a shorter name of something refused it SHALL fail with a message that says why it is refused and that a table or view is described by its whole name, and SHALL show no columns: what a short name means is not worked out here. The names of other tables and views can be short.
 
 #### Scenario: A read that cannot be checked
 
@@ -339,3 +339,9 @@ Some statements can lead past the check, so `db_query` SHALL refuse the followin
 - **GIVEN** the database of the examples with a view `duckdb_tables` on `system.main.enable_logging()`
 - **WHEN** `db_query` gets `SHOW TABLES` or `SELECT 1`
 - **THEN** the call fails with a message that names `duckdb_tables`, and logging is still off
+
+##### Example: a short name or a file when every statement is refused
+
+- **GIVEN** the database of the examples with a view `p.columns` on `system.main.nextval('s')`, which has the name of a view of DuckDB
+- **WHEN** `db_describe` gets `p.columns`, `t`, `'rows.csv'` or `nothing`, and then `test.main.t`
+- **THEN** the first four fail with a message that says that the definition of `columns` names `nextval()` with its schema, and the last one returns the columns of `t`
