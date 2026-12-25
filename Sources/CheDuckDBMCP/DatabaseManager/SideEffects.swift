@@ -135,7 +135,12 @@ struct SideEffects {
             throw DatabaseError.queryNotAllowed(Self.reason(for: function))
         }
         guard !bypasses.isEmpty else { return }
-        if let reason = bypasses.reason(for: parsed) { throw DatabaseError.queryNotAllowed("\(reason) Use db_execute.") }
+        if let reason = bypasses.reason(for: parsed) {
+            // Only for the message. A common table expression is not told apart from a table or view with its name.
+            let table = parsed.tables.first { bypasses.tablesAndViews[$0] ?? bypasses.databases[$0] != nil }
+            let advice = table.map { "If \($0) is a common table expression in the statement, give it another name. Otherwise use" } ?? "Use"
+            throw DatabaseError.queryNotAllowed("\(reason) \(advice) db_execute.")
+        }
         let ownNames = try connection.textRows("""
             SELECT 'function', function_name FROM system.main.duckdb_functions() WHERE database_name = 'system'
             UNION SELECT 'view', view_name FROM system.main.duckdb_views() WHERE database_name = 'system'

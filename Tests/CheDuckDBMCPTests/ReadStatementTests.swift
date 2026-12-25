@@ -190,6 +190,42 @@ struct ReadStatementTests {
         #expect(try await manager.describeTable("other").map(\.name) == ["in_p"])
     }
 
+    // spectra-scenario: read-only-queries / Statements that read / a refused view in another schema
+    /// These are refused before DuckDB looks for the name, because their definition names a function with its schema.
+    @Test func `A refused view is described only by a name with which DuckDB finds it`() async throws {
+        let db = try await TemporaryDatabase(extraSetup: [
+            "CREATE SEQUENCE s", "CREATE SCHEMA p", "CREATE VIEW only_main AS SELECT system.main.nextval('s') AS in_main", "CREATE VIEW p.only_p AS SELECT system.main.nextval('s') AS in_p",
+            "CREATE VIEW logs AS SELECT 1 AS n FROM system.main.enable_logging()", "CREATE VIEW p.\"a.b\" AS FROM p.only_p", "CREATE VIEW \"c\"\"d\" AS FROM only_main",
+        ])
+        let manager = try await db.connect()
+        for (change, found, notFound) in [
+            ("USE main", ["only_main": "in_main", "test.only_main": "in_main"], ["only_p", "test.only_p"]),
+            ("USE test.p", ["only_p": "in_p", "test.only_p": "in_p"], ["test.only_main"]),
+            ("BEGIN", ["only_p": "in_p", "test.only_p": "in_p"], ["test.only_main"]),
+        ] {
+            _ = try await manager.execute(change)
+            for (name, column) in found.merging(["p.only_p": "in_p", "test.p.only_p": "in_p", "main.only_main": "in_main", "main.logs": "n", "p.\"a.b\"": "in_p", "main.\"c\"\"d\"": "in_main"], uniquingKeysWith: { $1 }) {
+                #expect(try await manager.describeTable(name).map(\.name) == [column], "\(change); \(name)")
+            }
+            for name in notFound {
+                let error = await #expect(throws: DatabaseError.self, "\(change); \(name)") { _ = try await manager.describeTable(name) }
+                let words = "\(try #require(error))"
+                #expect(words.contains("does not exist") && !words.contains("pragma"), "\(change); \(name): \(words)")
+            }
+        }
+        #expect(try await manager.scalar("SELECT last_value FROM duckdb_sequences()") == nil)
+        #expect(try await manager.loggingIsOff())
+    }
+
+    // spectra-scenario: read-only-queries / Statements that read / a refused view with a name of DuckDB
+    @Test func `A refused view is not described in place of a view of DuckDB`() async throws {
+        let db = try await TemporaryDatabase(extraSetup: ["CREATE SEQUENCE s", "CREATE SCHEMA p", "CREATE VIEW p.duckdb_views AS SELECT system.main.nextval('s') AS mine"])
+        let manager = try await db.connect()
+        let error = await #expect(throws: DatabaseError.self) { _ = try await manager.describeTable("duckdb_views") }
+        #expect("\(try #require(error))".contains("database.schema.name"))
+        #expect(try await manager.describeTable("test.p.duckdb_views").map(\.name) == ["mine"])
+    }
+
     @Test func `An error of db_describe does not show the statement of the tool`() async throws {
         let db = try await TemporaryDatabase()
         let manager = try await db.connect()
@@ -228,8 +264,12 @@ struct ReadStatementTests {
                 #expect(try await manager.execute(left) == 0)
                 #expect(try await manager.rowsInT() == "3")
             }
-            // Also when the query fails after it has read the file.
+            // Nor when the query fails before it reads the file, which leaves the transaction open.
+            await #expect(throws: DatabaseError.self) { _ = try await manager.query("SELECT nothing FROM errors") }
+            #expect(try await manager.execute(left) == 0)
+            // After an error while it reads the file, DuckDB itself ends the transaction, so nothing has to be taken out.
             await #expect(throws: DatabaseError.self) { _ = try await manager.query("SELECT error(a::VARCHAR) FROM errors") }
+            await #expect(throws: DatabaseError.self) { _ = try await manager.execute(left) }
             _ = try await manager.execute("ROLLBACK")
             #expect(try await manager.execute(left) == 0)
         }

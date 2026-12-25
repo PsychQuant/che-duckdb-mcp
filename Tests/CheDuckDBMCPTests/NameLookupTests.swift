@@ -131,6 +131,23 @@ struct NameLookupTests {
         }
     }
 
+    // spectra-scenario: read-only-queries / A read that cannot be checked / a common table expression with the name of a refused view
+    /// Which of the two a name means is not worked out here, so such a query is refused. The message says how to go on.
+    @Test func `A common table expression with a refused name has to get another name`() async throws {
+        let db = try await TemporaryDatabase(extraSetup: Self.withSchema)
+        let manager = try await db.connect()
+        for (sql, name) in [("WITH direct AS (SELECT 1 AS a) SELECT * FROM direct", "direct"), ("WITH test AS (SELECT 1 AS a) FROM test", "test"), ("WITH on_that AS (SELECT 1 AS a) SELECT * FROM t, on_that", "on_that")] {
+            let error = await #expect(throws: CheDuckDBMCP.DatabaseError.self, "\(sql)") { _ = try await manager.query(sql) }
+            #expect("\(try #require(error))".contains("If \(name) is a common table expression in the statement, give it another name."))
+        }
+        for sql in ["WITH mine AS (SELECT 1 AS a) SELECT * FROM mine", "WITH direct AS (SELECT 1 AS a) SELECT * FROM t"] {
+            #expect(try await manager.query(sql).rowCount >= 1, "\(sql)")
+        }
+        // A macro is not looked for among the tables, so there the advice would not help.
+        let error = await #expect(throws: CheDuckDBMCP.DatabaseError.self) { _ = try await manager.query("SELECT number()") }
+        #expect(!"\(try #require(error))".contains("common table expression"))
+    }
+
     // spectra-scenario: read-only-queries / A read that cannot be checked / a function named with its schema under a name of DuckDB
     @Test func `Such a definition with a name of DuckDB is not used by DuckDB`() async throws {
         let db = try await TemporaryDatabase(extraSetup: ["CREATE VIEW duckdb_tables AS SELECT 'x' AS table_name FROM system.main.enable_logging()"])

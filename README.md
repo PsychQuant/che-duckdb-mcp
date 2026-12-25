@@ -183,7 +183,7 @@ id,name
      - a macro with the name of a function that has a side effect;
      - views that another client created without SQL.
    - If a definition in the database names a function with side effects with its schema, such as `system.main.nextval('s')`, or if there is a view without SQL, these are refused too:
-     - every table and view that has the name of that view or table in any schema, or the name of the database it is in, every macro that has the name of that macro, and everything that uses one of these;
+     - every table, view and common table expression (`WITH`) that has the name of that view or table in any schema, or the name of the database it is in, every macro that has the name of that macro, and everything that uses one of these. A common table expression works when you give it another name;
      - `query_table()`, `pragma_show()`, `pragma_table_info()`, `PRAGMA show`, `PRAGMA table_info`, built-in macros that use them, such as `histogram()`, and everything whose definition names one of these functions with its schema;
      - every statement, if that view or table has the name of a view of DuckDB, or that macro the name of a function of DuckDB, because DuckDB can use it in any statement.
    - Tables that `read_csv(…, store_rejects = true)` fills are gone after the call. To keep them, run the statement with `db_execute`.

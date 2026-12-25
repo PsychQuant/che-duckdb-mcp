@@ -155,14 +155,14 @@ struct ReadOnlyGuard {
     // MARK: - Looking up without planning
 
     /// The name, type and nullability of the columns of a table or view as the catalog has them, without planning a view.
-    /// Those of DuckDB are left out: `TABLES` is a word of `DESCRIBE`, not the name of `information_schema.tables`.
+    /// Those of `information_schema` are left out: `TABLES` is a word of `DESCRIBE`, not the name of one of them.
     /// Empty when `table` is not the name of one, and nil when it fits more than one: which of them DuckDB takes is not
-    /// worked out here.
+    /// worked out here. Throws DuckDB's error when DuckDB finds none by this name, as for one in another schema.
     func columnsInCatalog(of table: String) throws -> [[String?]]? {
         guard let name = try QueryParser.tableName(table) else { return [] }
         let rows = try connection.textRows("""
             SELECT database_name, schema_name, table_name, column_name, data_type, CASE WHEN is_nullable THEN 'YES' ELSE 'NO' END
-            FROM system.main.duckdb_columns() WHERE NOT internal ORDER BY column_index
+            FROM system.main.duckdb_columns() WHERE schema_name <> 'information_schema' ORDER BY column_index
             """)
         let tables = Dictionary(grouping: rows.filter { row in
             let place = row[0...2].map { QueryParser.folded($0 ?? "") }
@@ -171,7 +171,16 @@ struct ReadOnlyGuard {
             // DuckDB reads the `x` in `x.t` as a schema or as a database.
             return name.schema.isEmpty || name.schema == place[1] || name.schema == place[0]
         }) { Array($0[0...2]) }
-        return tables.count > 1 ? nil : tables.values.first?.map { Array($0[3...5]) } ?? []
+        guard tables.count < 2 else { return nil }
+        guard let columns = tables.values.first else { return [] }
+        // The text for `pragma_show` cannot hold a name with a quote.
+        if name.catalog.isEmpty, !(name.schema + name.name).contains("\"") {
+            // DuckDB looks the name up when this is prepared. It would plan a view only when this runs.
+            let path = [name.schema, name.name].filter { !$0.isEmpty }.map { "\"\($0)\"" }.joined(separator: ".")
+            let text = path.replacingOccurrences(of: "'", with: "''", options: .literal)
+            _ = try Self.namingLines(nil) { try prepare("FROM system.main.pragma_show('\(text)')") }
+        }
+        return columns.map { Array($0[3...5]) }
     }
 }
 

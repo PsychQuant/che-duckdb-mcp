@@ -183,7 +183,7 @@ id,name
      - 與有副作用的函式同名的巨集；
      - 其他 client 不經 SQL 建立的檢視表。
    - 資料庫裡有定義把有副作用的函式連同 schema 寫出來（例如 `system.main.nextval('s')`），或有不經 SQL 建立的檢視表時，另外拒絕：
-     - 任何 schema 裡與那個檢視表或資料表同名的資料表與檢視表、與它所在資料庫同名的資料表與檢視表、與那個巨集同名的巨集，以及用到這些的對象；
+     - 與那個檢視表或資料表同名（不論在哪個 schema），或與它所在資料庫同名的資料表、檢視表與 `WITH` 的暫時名稱（CTE），與那個巨集同名的巨集，以及用到這些的對象。`WITH` 的名稱換一個就能用；
      - `query_table()`、`pragma_show()`、`pragma_table_info()`、`PRAGMA show`、`PRAGMA table_info`，用到它們的內建巨集（例如 `histogram()`），以及定義裡把這些函式連同 schema 寫出來的對象；
      - 那個檢視表或資料表與 DuckDB 自己的檢視表同名，或那個巨集與 DuckDB 自己的函式同名時，所有敘述都拒絕，因為 DuckDB 在任何敘述裡都可能用到它。
    - `read_csv(…, store_rejects = true)` 寫入的資料表在呼叫結束後不會留下；要保留請用 `db_execute` 執行。
