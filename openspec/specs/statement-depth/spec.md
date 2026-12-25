@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change 'idd-8-deep-statements'. Update Purpose after archive.
+How deep a statement can be, and what happens when it is deeper.
 
 ## Requirements
 
