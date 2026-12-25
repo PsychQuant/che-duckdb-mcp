@@ -93,7 +93,8 @@ struct DeepStatementTests {
 
     /// No system gives a thread this stack.
     @Test func `Without a new thread the work is done all the same`() throws {
-        #expect(try LargeStack.run(stackSize: 1 << 60) { pthread_main_np() + 42 } == pthread_main_np() + 42)
+        #expect(try LargeStack.run(stackSize: 1 << 60) { pthread_self() } == pthread_self())
+        #expect(try LargeStack.run { pthread_self() } != pthread_self())
         #expect(throws: DatabaseError.self) { try LargeStack.run(stackSize: 1 << 60) { throw DatabaseError.notConnected } }
     }
 }

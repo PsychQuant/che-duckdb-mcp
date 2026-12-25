@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A deep statement, such as a sum of 600 terms or a chain of 200 common table expressions, no longer ends the server (PsychQuant/che-duckdb-mcp#8). It runs up to DuckDB's limit, `max_expression_depth` (1000 levels as DuckDB counts them), and over that it is an error. This is not so for the definition of a table: a generated column, `DEFAULT` or `CHECK` with 600 or more levels can still end the server (PsychQuant/che-duckdb-mcp#16).
+- A deep statement, such as a sum of 600 terms or a chain of 200 common table expressions, no longer ends the server (PsychQuant/che-duckdb-mcp#8). It runs up to DuckDB's limit, `max_expression_depth` (1000 levels as DuckDB counts them), and over that it is an error. This is not so for the definition of a table (PsychQuant/che-duckdb-mcp#16): a generated column with 600 levels ended the server at an insert, and a generated column, `DEFAULT` or `CHECK` with 950 levels at a query or a list.
 - `db_connect`, `get_function_docs` and `get_sql_syntax` escape the path or name in their JSON answers (PsychQuant/che-duckdb-mcp#6). Before, a quotation mark, a backslash or a control character in it could make the answer invalid or change the text.
 - `db_connect` reports a storage version mismatch only when DuckDB does. Before, every I/O error, such as a missing folder or a locked file, was reported as one.
 
