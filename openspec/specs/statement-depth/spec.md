@@ -8,7 +8,7 @@ How deep a statement can be, and what happens when it is deeper.
 
 ### Requirement: Deep statements do not end the server
 
-The depth of a query or statement SHALL NOT end the server, as long as DuckDB's own limit for it, `max_expression_depth`, has its default of 1000. `db_query`, `db_describe` and `db_execute` SHALL run a statement within the limit, as DuckDB counts the levels. For a deeper one they SHALL return DuckDB's error, and the server SHALL go on. `db_connect` SHALL open and close a file whose definitions are that deep.
+The depth of a query or statement SHALL NOT end the server, as long as DuckDB's own limit for it, `max_expression_depth`, has its default of 1000. `db_query`, `db_describe` and `db_execute` SHALL run a statement within the limit, as DuckDB counts the levels. `db_query` puts the query into another one, which counts as one level. For a deeper one they SHALL return DuckDB's error, and the server SHALL go on. `db_connect` SHALL open and close a file whose definitions are that deep.
 
 This requirement does not cover the threads that DuckDB starts itself, which have a stack of 512 KB. They work with the expressions in the definition of a table: they bind generated columns when rows are inserted, and turn every definition into text when tables are listed and when `db_query` or `db_describe` look for side effects. In a release build a generated column with 600 levels ended the server at an insert, and a `CHECK`, a `DEFAULT` or a generated column with 950 levels at a query or a list. With 400 levels nothing did.
 
