@@ -8,7 +8,9 @@ How deep a statement can be, and what happens when it is deeper.
 
 ### Requirement: Deep statements do not end the server
 
-The depth of a statement SHALL NOT end the server, as long as DuckDB's own limit for it, `max_expression_depth`, has its default of 1000. `db_query`, `db_describe` and `db_execute` SHALL run a statement within the limit, as DuckDB counts the levels. For a deeper one they SHALL return DuckDB's error, and the server SHALL go on.
+The depth of a statement SHALL NOT end the server, as long as DuckDB's own limit for it, `max_expression_depth`, has its default of 1000. `db_query`, `db_describe` and `db_execute` SHALL run a statement within the limit, as DuckDB counts the levels. For a deeper one they SHALL return DuckDB's error, and the server SHALL go on. `db_connect` SHALL open and close a file whose definitions are that deep.
+
+One case is left, because DuckDB starts threads of its own with a small stack: turning the definition of a table with a `CHECK` of about 950 levels or more into text, which `db_list_tables`, `db_info` and functions such as `duckdb_tables()` do, can still end the server.
 
 This requirement does not limit the memory and the time that a statement takes. Some deep statements, such as a list nested hundreds of levels deep, need gigabytes.
 
@@ -34,3 +36,15 @@ This requirement does not limit the memory and the time that a statement takes. 
 - **GIVEN** a database with a view on `system.main.nextval('s')`
 - **WHEN** `db_query` gets a chain of 100 common table expressions
 - **THEN** it returns 1 row
+
+##### Example: in a view
+
+- **GIVEN** a view on a sum of 250 terms
+- **WHEN** `db_list_tables`, `db_info`, `db_describe` with its name, and `db_query` with `FROM deep` are called
+- **THEN** each of them works, and the last one returns 250
+
+##### Example: in a file that was not closed
+
+- **GIVEN** a file with a table whose `CHECK` has 900 nested calls, left behind by a server that was ended
+- **WHEN** `db_connect` opens it, `SELECT 42` runs, and the file is closed
+- **THEN** each of them works
