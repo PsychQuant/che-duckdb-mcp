@@ -209,6 +209,10 @@ struct ReadStatementTests {
         }
         let error = await #expect(throws: DatabaseError.self) { _ = try await manager.describeTable("test.main.logs_") }
         #expect(!"\(try #require(error))".contains("database.schema.name"))
+        // No table or view has this name, but its last part is the name of something refused.
+        let nowhere = await #expect(throws: DatabaseError.self) { _ = try await manager.describeTable("test.nosuch.logs") }
+        let words = try #require(nowhere?.errorDescription)
+        #expect(words.contains("enable_logging()") && words.hasSuffix(" There is no table or view test.nosuch.logs."), "\(words)")
         #expect(try await manager.describeTable("test.main.t").map(\.name) == ["a", "b"])
         #expect(try await manager.scalar("SELECT last_value FROM duckdb_sequences() WHERE database_name = 'test'") == nil)
         #expect(try await manager.loggingIsOff())

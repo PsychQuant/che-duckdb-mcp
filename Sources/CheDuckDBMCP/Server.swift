@@ -5,7 +5,7 @@ import MCP
 public class CheDuckDBMCPServer {
     private let server: Server
     private let transport: StdioTransport
-    private let docsManager = DocsManager()
+    private let docsManager: DocsManager
     private var searchEngine = SearchEngine()
     private let databaseManager = DatabaseManager()
     private let resultFormatter = ResultFormatter()
@@ -13,7 +13,17 @@ public class CheDuckDBMCPServer {
     /// All available tools
     private let tools: [Tool]
 
-    public init() async throws {
+    public convenience init() async throws {
+        // Initialize documentation and build search index
+        let docsManager = DocsManager()
+        try await docsManager.initialize()
+        await self.init(docsManager: docsManager)
+    }
+
+    /// Uses the documentation as it is, so that tests can call the tools without a network.
+    init(docsManager: DocsManager) async {
+        self.docsManager = docsManager
+
         // Define all tools
         tools = Self.defineTools()
 
@@ -26,10 +36,7 @@ public class CheDuckDBMCPServer {
 
         transport = StdioTransport()
 
-        // Initialize documentation and build search index
-        try await docsManager.initialize()
-        let allSections = await docsManager.getAllSections()
-        searchEngine.buildIndex(sections: allSections)
+        searchEngine.buildIndex(sections: await docsManager.getAllSections())
 
         // Register handlers
         await registerHandlers()
@@ -322,7 +329,7 @@ public class CheDuckDBMCPServer {
 
     // MARK: - Tool Execution
 
-    private func executeToolCall(_ params: CallTool.Parameters) async -> CallTool.Result {
+    func executeToolCall(_ params: CallTool.Parameters) async -> CallTool.Result {
         do {
             let result: String
             switch params.name {
