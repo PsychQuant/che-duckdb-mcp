@@ -1,11 +1,8 @@
 import Foundation
 import DuckDB
 
-/// Manages DuckDB database connections and query execution
+/// Manages DuckDB database connections and query execution. Everything that DuckDB does here is done in `LargeStack.run`.
 public actor DatabaseManager {
-    private let thread = DatabaseThread()
-    public nonisolated var unownedExecutor: UnownedSerialExecutor { thread.asUnownedSerialExecutor() }
-
     /// Current database instance
     private var database: Database?
 
@@ -73,44 +70,46 @@ public actor DatabaseManager {
     ///   - readOnly: Whether DuckDB opens the file read-only. A database in memory has no such mode; there the flag
     ///     only makes `execute` refuse to run.
     public func connect(path: String? = nil, readOnly: Bool = false) async throws {
-        // Close existing connection if any
-        await disconnect()
+        try LargeStack.run {
+            // Close existing connection if any
+            close()
 
-        do {
-            if let path = path {
-                // Storage version compatibility check
-                if let versionInfo = self.readStorageVersion(at: path) {
-                    // Log version for diagnostics; actual compatibility is enforced by DuckDB itself
-                    FileHandle.standardError.write(Data("[INFO] Database storage version: \(versionInfo)\n".utf8))
+            do {
+                if let path = path {
+                    // Storage version compatibility check
+                    if let versionInfo = self.readStorageVersion(at: path) {
+                        // Log version for diagnostics; actual compatibility is enforced by DuckDB itself
+                        FileHandle.standardError.write(Data("[INFO] Database storage version: \(versionInfo)\n".utf8))
+                    }
+
+                    let fileURL = URL(fileURLWithPath: path)
+                    let store = try Database.Store.file(at: fileURL)
+                    let config = Database.Configuration()
+                    if readOnly {
+                        try config.setValue("READ_ONLY", forKey: "access_mode")
+                    }
+                    database = try Database(store: store, configuration: config)
+                } else {
+                    // In-memory database — skip version check
+                    database = try Database(store: .inMemory)
                 }
 
-                let fileURL = URL(fileURLWithPath: path)
-                let store = try Database.Store.file(at: fileURL)
-                let config = Database.Configuration()
-                if readOnly {
-                    try config.setValue("READ_ONLY", forKey: "access_mode")
+                connection = try database?.connect()
+                currentPath = path
+                isReadOnly = readOnly
+            } catch {
+                let errorMsg = Self.extractMessage(from: error)
+                // DuckDB reports a version mismatch as an IO Error, like a missing or locked file. Only its two wordings
+                // for the version are told apart here; any other IO Error keeps its own message.
+                let words = errorMsg.replacingOccurrences(of: path ?? "", with: "", options: .literal)
+                if words.contains("file with version number") || words.contains("storage version") {
+                    throw DatabaseError.storageVersionMismatch(
+                        details: errorMsg,
+                        suggestion: "The database file was created with a newer DuckDB version. Upgrade che-duckdb-mcp or use the DuckDB CLI to export/re-import the data."
+                    )
                 }
-                database = try Database(store: store, configuration: config)
-            } else {
-                // In-memory database — skip version check
-                database = try Database(store: .inMemory)
+                throw DatabaseError.connectionFailed(errorMsg)
             }
-
-            connection = try database?.connect()
-            currentPath = path
-            isReadOnly = readOnly
-        } catch {
-            let errorMsg = Self.extractMessage(from: error)
-            // DuckDB reports a version mismatch as an IO Error, like a missing or locked file. Only its two wordings
-            // for the version are told apart here; any other IO Error keeps its own message.
-            let words = errorMsg.replacingOccurrences(of: path ?? "", with: "", options: .literal)
-            if words.contains("file with version number") || words.contains("storage version") {
-                throw DatabaseError.storageVersionMismatch(
-                    details: errorMsg,
-                    suggestion: "The database file was created with a newer DuckDB version. Upgrade che-duckdb-mcp or use the DuckDB CLI to export/re-import the data."
-                )
-            }
-            throw DatabaseError.connectionFailed(errorMsg)
         }
     }
 
@@ -131,6 +130,10 @@ public actor DatabaseManager {
 
     /// Disconnect from current database
     public func disconnect() async {
+        try? LargeStack.run { close() }
+    }
+
+    private func close() {
         connection = nil
         database = nil
         currentPath = nil
@@ -158,12 +161,14 @@ public actor DatabaseManager {
     ///   - limit: Maximum number of rows to return
     /// - Returns: Query result set
     public func query(_ sql: String, limit: Int = 1000) async throws -> QueryResultSet {
-        guard limit >= 0 else {
-            throw DatabaseError.invalidParameter("limit must not be negative")
+        try LargeStack.run {
+            guard limit >= 0 else {
+                throw DatabaseError.invalidParameter("limit must not be negative")
+            }
+            // One row more than asked for shows whether there are more.
+            let maxRows = limit == .max ? nil : limit + 1
+            return try read { try extractResultSet(from: $0.read(sql, maxRows: maxRows), limit: limit) }
         }
-        // One row more than asked for shows whether there are more.
-        let maxRows = limit == .max ? nil : limit + 1
-        return try read { try extractResultSet(from: $0.read(sql, maxRows: maxRows), limit: limit) }
     }
 
     /// Run `body` with the checks of the tools that only read
@@ -193,22 +198,24 @@ public actor DatabaseManager {
     /// - Parameter sql: SQL statement
     /// - Returns: Number of affected rows (if applicable)
     public func execute(_ sql: String) async throws -> Int {
-        guard let conn = connection else {
-            throw DatabaseError.notConnected
-        }
+        try LargeStack.run {
+            guard let conn = connection else {
+                throw DatabaseError.notConnected
+            }
 
-        // Check if read-only
-        if isReadOnly {
-            throw DatabaseError.readOnlyViolation
-        }
+            // Check if read-only
+            if isReadOnly {
+                throw DatabaseError.readOnlyViolation
+            }
 
-        do {
-            let result = try conn.query(sql)
-            // DuckDB doesn't return affected rows directly for all operations
-            // Return row count if available
-            return Int(result.rowCount)
-        } catch {
-            throw DatabaseError.executionFailed(Self.extractMessage(from: error))
+            do {
+                let result = try conn.query(sql)
+                // DuckDB doesn't return affected rows directly for all operations
+                // Return row count if available
+                return Int(result.rowCount)
+            } catch {
+                throw DatabaseError.executionFailed(Self.extractMessage(from: error))
+            }
         }
     }
 
@@ -218,51 +225,53 @@ public actor DatabaseManager {
     ///   - schema: Filter by schema name
     /// - Returns: List of table information
     public func listTables(includeViews: Bool = true, schema: String? = nil) async throws -> [TableInfo] {
-        guard let conn = connection else {
-            throw DatabaseError.notConnected
-        }
-
-        var sql = """
-            SELECT table_schema, table_name, table_type
-            FROM \(Self.tablesAndViews)
-            WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
-            """
-
-        if !includeViews {
-            sql += " AND table_type = 'BASE TABLE'"
-        }
-
-        if schema != nil {
-            sql += " AND table_schema = $1"
-        }
-
-        sql += " ORDER BY table_schema, table_name"
-
-        do {
-            let statement = try PreparedStatement(connection: conn, query: sql)
-            if let schema { try statement.bind(schema, at: 1) }
-            let result = try statement.execute()
-            var tables: [TableInfo] = []
-
-            let schemaCol = result[DBInt(0)].cast(to: String.self)
-            let nameCol = result[DBInt(1)].cast(to: String.self)
-            let typeCol = result[DBInt(2)].cast(to: String.self)
-
-            for i: DBInt in 0..<result.rowCount {
-                let schema = schemaCol[i] ?? ""
-                let name = nameCol[i] ?? ""
-                let type = typeCol[i] ?? ""
-
-                tables.append(TableInfo(
-                    schema: schema,
-                    name: name,
-                    type: type == "VIEW" ? .view : .table
-                ))
+        try LargeStack.run {
+            guard let conn = connection else {
+                throw DatabaseError.notConnected
             }
 
-            return tables
-        } catch {
-            throw DatabaseError.queryFailed(Self.extractMessage(from: error))
+            var sql = """
+                SELECT table_schema, table_name, table_type
+                FROM \(Self.tablesAndViews)
+                WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
+                """
+
+            if !includeViews {
+                sql += " AND table_type = 'BASE TABLE'"
+            }
+
+            if schema != nil {
+                sql += " AND table_schema = $1"
+            }
+
+            sql += " ORDER BY table_schema, table_name"
+
+            do {
+                let statement = try PreparedStatement(connection: conn, query: sql)
+                if let schema { try statement.bind(schema, at: 1) }
+                let result = try statement.execute()
+                var tables: [TableInfo] = []
+
+                let schemaCol = result[DBInt(0)].cast(to: String.self)
+                let nameCol = result[DBInt(1)].cast(to: String.self)
+                let typeCol = result[DBInt(2)].cast(to: String.self)
+
+                for i: DBInt in 0..<result.rowCount {
+                    let schema = schemaCol[i] ?? ""
+                    let name = nameCol[i] ?? ""
+                    let type = typeCol[i] ?? ""
+
+                    tables.append(TableInfo(
+                        schema: schema,
+                        name: name,
+                        type: type == "VIEW" ? .view : .table
+                    ))
+                }
+
+                return tables
+            } catch {
+                throw DatabaseError.queryFailed(Self.extractMessage(from: error))
+            }
         }
     }
 
@@ -271,23 +280,25 @@ public actor DatabaseManager {
     ///   only by its whole name, `database.schema.name`.
     /// - Returns: Column information
     public func describeTable(_ table: String) async throws -> [ColumnInfo] {
-        do {
-            return try describe("DESCRIBE \(table)", lineOffset: nil)
-        } catch let refusal as DatabaseError {
-            // DuckDB plans a view to describe it. One that may not be planned can still be looked up.
-            // Then the advice is for a name and not for a query.
-            guard case .queryNotAllowed(let reason, _) = refusal, let name = try QueryParser.tableName(table) else { throw refusal }
-            guard name.isWhole else {
-                throw DatabaseError.queryNotAllowed(reason, advice: """
-                    If \(table) is the name of a table or view, db_describe gives its columns for the whole name, \
-                    database.schema.name.
-                    """)
+        try LargeStack.run {
+            do {
+                return try describe("DESCRIBE \(table)", lineOffset: nil)
+            } catch let refusal as DatabaseError {
+                // DuckDB plans a view to describe it. One that may not be planned can still be looked up.
+                // Then the advice is for a name and not for a query.
+                guard case .queryNotAllowed(let reason, _) = refusal, let name = try QueryParser.tableName(table) else { throw refusal }
+                guard name.isWhole else {
+                    throw DatabaseError.queryNotAllowed(reason, advice: """
+                        If \(table) is the name of a table or view, db_describe gives its columns for the whole name, \
+                        database.schema.name.
+                        """)
+                }
+                let columns = try read { try $0.columnsInCatalog(of: name) }
+                guard !columns.isEmpty else {
+                    throw DatabaseError.queryNotAllowed(reason, advice: "There is no table or view \(table).")
+                }
+                return columns.map { ColumnInfo(name: $0[0] ?? "", type: $0[1] ?? "", nullable: $0[2] == "YES") }
             }
-            let columns = try read { try $0.columnsInCatalog(of: name) }
-            guard !columns.isEmpty else {
-                throw DatabaseError.queryNotAllowed(reason, advice: "There is no table or view \(table).")
-            }
-            return columns.map { ColumnInfo(name: $0[0] ?? "", type: $0[1] ?? "", nullable: $0[2] == "YES") }
         }
     }
 
@@ -295,12 +306,14 @@ public actor DatabaseManager {
     /// - Parameter query: SQL query
     /// - Returns: Column information for the result
     public func describeQuery(_ query: String) async throws -> [ColumnInfo] {
-        do {
-            return try describe("DESCRIBE (\n\(StatementText.withoutTerminator(query))\n)", lineOffset: 1)
-        } catch let error as DatabaseError {
-            // A comment after the semicolon does not fit into the parentheses. Without them a name is a table, not a query.
-            guard (try? QueryParser.isOneQuery(query)) == true, let columns = try? describe("DESCRIBE \(query)") else { throw error }
-            return columns
+        try LargeStack.run {
+            do {
+                return try describe("DESCRIBE (\n\(StatementText.withoutTerminator(query))\n)", lineOffset: 1)
+            } catch let error as DatabaseError {
+                // A comment after the semicolon does not fit into the parentheses. Without them a name is a table, not a query.
+                guard (try? QueryParser.isOneQuery(query)) == true, let columns = try? describe("DESCRIBE \(query)") else { throw error }
+                return columns
+            }
         }
     }
 
@@ -322,36 +335,38 @@ public actor DatabaseManager {
 
     /// Get database information
     public func getDatabaseInfo() async throws -> DatabaseInfo {
-        guard let conn = connection else {
-            throw DatabaseError.notConnected
+        try LargeStack.run {
+            guard let conn = connection else {
+                throw DatabaseError.notConnected
+            }
+
+            let version: String
+            let tableCount: Int64
+
+            do {
+                // Get DuckDB version
+                let versionResult = try conn.query("SELECT system.main.version()")
+                version = versionResult[DBInt(0)].cast(to: String.self)[DBInt(0)] ?? "unknown"
+
+                // Get table count
+                let tableCountResult = try conn.query("""
+                    SELECT system.main.count_star() FROM \(Self.tablesAndViews)
+                    WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
+                    """)
+                tableCount = tableCountResult[DBInt(0)].cast(to: Int64.self)[DBInt(0)] ?? 0
+            } catch {
+                throw DatabaseError.queryFailed(Self.extractMessage(from: error))
+            }
+
+            return DatabaseInfo(
+                version: version,
+                swiftBindingRevision: Self.swiftBindingRevision,
+                path: currentPath,
+                isInMemory: currentPath == nil,
+                isReadOnly: isReadOnly,
+                tableCount: Int(tableCount)
+            )
         }
-
-        let version: String
-        let tableCount: Int64
-
-        do {
-            // Get DuckDB version
-            let versionResult = try conn.query("SELECT system.main.version()")
-            version = versionResult[DBInt(0)].cast(to: String.self)[DBInt(0)] ?? "unknown"
-
-            // Get table count
-            let tableCountResult = try conn.query("""
-                SELECT system.main.count_star() FROM \(Self.tablesAndViews)
-                WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
-                """)
-            tableCount = tableCountResult[DBInt(0)].cast(to: Int64.self)[DBInt(0)] ?? 0
-        } catch {
-            throw DatabaseError.queryFailed(Self.extractMessage(from: error))
-        }
-
-        return DatabaseInfo(
-            version: version,
-            swiftBindingRevision: Self.swiftBindingRevision,
-            path: currentPath,
-            isInMemory: currentPath == nil,
-            isReadOnly: isReadOnly,
-            tableCount: Int(tableCount)
-        )
     }
 
     // MARK: - Private Helpers

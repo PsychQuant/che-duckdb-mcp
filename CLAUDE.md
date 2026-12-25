@@ -40,7 +40,7 @@ Sources/CheDuckDBMCP/
 ├── Version.swift           # 版本常數
 ├── DatabaseManager/
 │   ├── DatabaseManager.swift   # DuckDB 連線、查詢、DDL/DML
-│   ├── DatabaseThread.swift    # DuckDB 用的大堆疊執行緒，DatabaseManager 的工作都在這裡跑
+│   ├── LargeStack.swift        # 在大堆疊的執行緒上執行；DatabaseManager 裡碰到 DuckDB 的工作都經過它
 │   ├── ReadOnlyGuard.swift     # db_query、db_describe 的唯讀檢查
 │   ├── SideEffects.swift       # 查詢執行期間，用同名的暫時巨集擋住有副作用的函式
 │   ├── QueryParser.swift       # 以 DuckDB 的 parser 取出查詢裡的名稱

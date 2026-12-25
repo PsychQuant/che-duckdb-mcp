@@ -64,4 +64,29 @@ struct DeepStatementTests {
         _ = try await manager.execute("CREATE VIEW odd AS SELECT system.main.nextval('s') AS n")
         #expect(try await manager.scalar(Shape.chain.sql(100)) == "1")
     }
+
+    // spectra-scenario: statement-depth / A deep statement / in a view
+    @Test func `A deep view can be listed, described and read`() async throws {
+        let manager = try await manager()
+        _ = try await manager.execute("CREATE VIEW deep AS " + Shape.sum.sql(250))
+        #expect(try await manager.listTables().map(\.name) == ["deep", "many"])
+        #expect(try await manager.getDatabaseInfo().tableCount == 2)
+        #expect(try await manager.describeTable("deep").map(\.name) == ["n"])
+        #expect(try await manager.scalar("FROM deep") == "250")
+    }
+
+    // spectra-scenario: statement-depth / A deep statement / in a file that was not closed
+    /// DuckDB reads the definitions when it opens the file, and releases them by recursion too when it closes it.
+    @Test func `A file with a deep definition can be opened and closed after the server was ended`() async throws {
+        let db = try await TemporaryDatabase()
+        let manager = try await db.connect()
+        let calls = String(repeating: "abs(", count: 900) + "a" + String(repeating: ")", count: 900)
+        _ = try await manager.execute("CREATE TABLE checked (a INTEGER CHECK (\(calls) > 0))")
+        for end in ["", ".wal"] { try FileManager.default.copyItem(atPath: db.path + end, toPath: db.file("copy.duckdb") + end) }
+
+        try await manager.connect(path: db.file("copy.duckdb"))
+        #expect(try await manager.scalar("SELECT 42") == "42")
+        await manager.disconnect()
+        #expect(await manager.isConnected() == false)
+    }
 }
