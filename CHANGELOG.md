@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The output of `db_query` follows the types of the columns** (PsychQuant/che-duckdb-mcp#4, PsychQuant/che-duckdb-mcp#11). A program that reads the output may have to change:
+  - Text is a string in JSON, whatever it looks like. Before, `'00123'` became `123` and `'True'` became `true`.
+  - `NULL` is `null` in JSON. Before, the column was missing. In CSV an empty text is now `""` and `NULL` is empty, and in Markdown `NULL` is `*NULL*`.
+  - Dates, times and intervals are as DuckDB writes them, such as `2026-01-02`. Before, they were in a notation of Swift, such as `Date(days: 20455)`.
+  - Numbers have the digits that DuckDB writes, such as `1.50` and `3.0`. Before, long ones were rounded.
+  - In JSON each row is one line, with the columns in the order of the query. Before, they were sorted by name.
 - `db_query` returns at most `limit` rows whatever the text contains. Before, the word `limit` anywhere in the text switched the limit off in DuckDB, and the rows were cut off only after all of them had been produced. A negative `limit` is an error; before, it ended the server.
 - `EXPLAIN` and the PRAGMAs that only report now work in `db_query` without the word `limit` in the text. Other PRAGMAs are refused.
 - `db_list_tables` and `db_info` read DuckDB's catalog and no longer a view of the database that is named `duckdb_views`.
@@ -25,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `db_query` returns values of every type (PsychQuant/che-duckdb-mcp#4). Before, a `HUGEINT`, which `sum()` of integers returns, and lists, structs, maps, enums, blobs, bits and `TIMESTAMPTZ` were missing without a message, and a `VARIANT` column ended the server.
+- The texts and numbers `inf` and `nan` no longer end the server in JSON output (PsychQuant/che-duckdb-mcp#11).
+- A text with an emoji is no longer cut in Markdown, and one with a Windows line break gets quotation marks in CSV.
 - A deep statement, such as a sum of 600 terms or a chain of 200 common table expressions, no longer ends the server (PsychQuant/che-duckdb-mcp#8). It runs up to DuckDB's limit, `max_expression_depth` (1000 levels as DuckDB counts them), and over that it is an error. This is not so for the definition of a table (PsychQuant/che-duckdb-mcp#16): a generated column with 600 levels ended the server at an insert, and a generated column, `DEFAULT` or `CHECK` with 950 levels at a query or a list.
 - `db_connect`, `get_function_docs` and `get_sql_syntax` escape the path or name in their JSON answers (PsychQuant/che-duckdb-mcp#6). Before, a quotation mark, a backslash or a control character in it could make the answer invalid or change the text.
 - `db_connect` reports a storage version mismatch only when DuckDB does. Before, every I/O error, such as a missing folder or a locked file, was reported as one.

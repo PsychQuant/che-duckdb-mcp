@@ -230,7 +230,7 @@ public class CheDuckDBMCPServer {
                         "format": .object([
                             "type": .string("string"),
                             "enum": .array([.string("json"), .string("markdown"), .string("csv")]),
-                            "description": .string("Output format: json, markdown, or csv. Default: json")
+                            "description": .string("Output format: json, markdown, or csv. Default: json. In json, numbers and booleans are written as such, NULL is null, and values of every other type (dates, lists, structs, ...) are strings as DuckDB writes them")
                         ]),
                         "limit": .object([
                             "type": .string("integer"),

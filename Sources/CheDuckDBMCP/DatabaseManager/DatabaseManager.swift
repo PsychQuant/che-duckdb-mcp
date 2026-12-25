@@ -167,7 +167,10 @@ public actor DatabaseManager {
             }
             // One row more than asked for shows whether there are more.
             let maxRows = limit == .max ? nil : limit + 1
-            return try read { try extractResultSet(from: $0.read(sql, maxRows: maxRows), limit: limit) }
+            return try read { session in
+                let (result, hasTypes) = try session.readAsText(sql, maxRows: maxRows)
+                return resultSet(from: result, hasTypes: hasTypes, limit: limit)
+            }
         }
     }
 
@@ -371,138 +374,17 @@ public actor DatabaseManager {
 
     // MARK: - Private Helpers
 
-    private func extractResultSet(from result: ResultSet, limit: Int) -> QueryResultSet {
-        var columns: [String] = []
-        var types: [String] = []
-        var rows: [[String?]] = []
-
-        // Extract column names and types
-        for i: DBInt in 0..<result.columnCount {
-            let col = result[i]
-            columns.append(col.name)
-            types.append(col.underlyingDatabaseType.description)
-        }
-
-        // Extract rows
-        let rowCount = min(Int(result.rowCount), limit)
-        for rowIdx in 0..<rowCount {
-            var row: [String?] = []
-            for colIdx: DBInt in 0..<result.columnCount {
-                let value = extractCellValue(from: result, row: DBInt(rowIdx), column: colIdx)
-                row.append(value)
-            }
-            rows.append(row)
-        }
-
+    /// The rows of `ReadOnlyGuard.readAsText`
+    private func resultSet(from result: ResultSet, hasTypes: Bool, limit: Int) -> QueryResultSet {
+        let width = hasTypes ? result.columnCount / 2 : result.columnCount
+        let texts = (0..<width).map { result[$0].cast(to: String.self) }
+        let types = (width..<result.columnCount).map { result[$0].cast(to: String.self) }
         return QueryResultSet(
-            columns: columns,
-            types: types,
-            rows: rows,
-            rowCount: rows.count,
-            hasMoreRows: Int(result.rowCount) > limit
+            columns: (0..<width).map { result[$0].name },
+            types: hasTypes ? types.map { result.rowCount == 0 ? "" : $0[0] ?? "" } : texts.map { _ in "VARCHAR" },
+            rows: (0..<min(result.rowCount, DBInt(limit))).map { row in texts.map { $0[row] } },
+            hasMoreRows: result.rowCount > DBInt(limit)
         )
-    }
-
-    private func extractCellValue(from result: ResultSet, row: DBInt, column: DBInt) -> String? {
-        let col = result[column]
-        let dataType = col.underlyingDatabaseType
-
-        // Handle based on the underlying type
-        switch dataType {
-        case .varchar, .blob:
-            return col.cast(to: String.self)[row]
-
-        case .boolean:
-            if let value = col.cast(to: Bool.self)[row] {
-                return String(value)
-            }
-
-        case .tinyint:
-            if let value = col.cast(to: Int8.self)[row] {
-                return String(value)
-            }
-
-        case .smallint:
-            if let value = col.cast(to: Int16.self)[row] {
-                return String(value)
-            }
-
-        case .integer:
-            if let value = col.cast(to: Int32.self)[row] {
-                return String(value)
-            }
-
-        case .bigint:
-            if let value = col.cast(to: Int64.self)[row] {
-                return String(value)
-            }
-
-        case .utinyint:
-            if let value = col.cast(to: UInt8.self)[row] {
-                return String(value)
-            }
-
-        case .usmallint:
-            if let value = col.cast(to: UInt16.self)[row] {
-                return String(value)
-            }
-
-        case .uinteger:
-            if let value = col.cast(to: UInt32.self)[row] {
-                return String(value)
-            }
-
-        case .ubigint:
-            if let value = col.cast(to: UInt64.self)[row] {
-                return String(value)
-            }
-
-        case .float:
-            if let value = col.cast(to: Float.self)[row] {
-                return String(value)
-            }
-
-        case .double:
-            if let value = col.cast(to: Double.self)[row] {
-                return String(value)
-            }
-
-        case .decimal:
-            if let value = col.cast(to: Decimal.self)[row] {
-                return "\(value)"
-            }
-
-        case .date:
-            if let value = col.cast(to: Date.self)[row] {
-                return String(describing: value)
-            }
-
-        case .timestamp, .timestampS, .timestampMS, .timestampNS:
-            if let value = col.cast(to: Timestamp.self)[row] {
-                return String(describing: value)
-            }
-
-        case .time:
-            if let value = col.cast(to: Time.self)[row] {
-                return String(describing: value)
-            }
-
-        case .interval:
-            if let value = col.cast(to: Interval.self)[row] {
-                return String(describing: value)
-            }
-
-        case .uuid:
-            if let value = col.cast(to: UUID.self)[row] {
-                return value.uuidString
-            }
-
-        default:
-            // For unknown types, try String conversion
-            return col.cast(to: String.self)[row]
-        }
-
-        return nil
     }
 }
 
@@ -548,9 +430,11 @@ public struct DatabaseInfo: Codable, Sendable {
 /// Query result set
 public struct QueryResultSet: Codable, Sendable {
     public let columns: [String]
+    /// The type of each column as DuckDB writes it, or empty texts when the statement produced no rows
     public let types: [String]
+    /// The values as DuckDB writes them as texts, or nil for `NULL`
     public let rows: [[String?]]
-    public let rowCount: Int
+    public var rowCount: Int { rows.count }
     /// Whether the statement produced more rows than `rows` holds
     public let hasMoreRows: Bool
 }

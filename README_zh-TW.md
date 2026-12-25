@@ -154,6 +154,8 @@ claude mcp add --scope user --transport stdio che-duckdb-mcp -- ~/bin/CheDuckDBM
 ]
 ```
 
+由欄位的型別決定寫法：數字與布林值照原樣，`NULL` 是 `null`，其他型別（文字、日期、清單、struct 等）一律是字串，內容是 DuckDB 自己的寫法，例如 `"2026-01-02"`、`"[1, 2]"`。數字保留全部位數。JSON 沒有無限大與 NaN，所以 `inf`、`nan` 是字串。
+
 ### Markdown 格式（推薦閱讀）
 ```markdown
 | id | name  |
@@ -168,6 +170,8 @@ id,name
 1,Alice
 2,Bob
 ```
+
+`NULL` 在 Markdown 裡是 `*NULL*`；在 CSV 裡留空，空字串則是 `""`。
 
 ---
 

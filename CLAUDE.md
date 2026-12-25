@@ -45,7 +45,7 @@ Sources/CheDuckDBMCP/
 │   ├── SideEffects.swift       # 查詢執行期間，用同名的暫時巨集擋住有副作用的函式
 │   ├── QueryParser.swift       # 以 DuckDB 的 parser 取出查詢裡的名稱
 │   ├── StatementText.swift     # 讀 EXPLAIN 與 PRAGMA 的開頭
-│   └── ResultFormatter.swift   # JSON/Markdown/CSV 輸出
+│   └── ResultFormatter.swift   # JSON/Markdown/CSV 輸出；值的文字與型別都來自 DuckDB（ReadOnlyGuard.readAsText）
 └── DocsManager/
     ├── DocsManager.swift       # 文檔下載、快取管理
     ├── MarkdownParser.swift    # 文檔 Markdown 解析

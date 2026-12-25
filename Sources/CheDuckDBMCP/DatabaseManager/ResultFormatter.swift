@@ -28,42 +28,53 @@ public struct ResultFormatter {
         }
     }
 
+    // MARK: - Types
+
+    private static let integerTypes: Set<String> = [
+        "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT", "BIGNUM",
+    ]
+
+    private static func isNumber(_ type: String) -> Bool {
+        integerTypes.contains(type) || type == "FLOAT" || type == "DOUBLE" || type.hasPrefix("DECIMAL(")
+    }
+
     // MARK: - JSON Format
 
+    /// One line for each row. Written here and not by `JSONSerialization`, which rounds long numbers and ends the process at
+    /// an infinite one.
     private func formatAsJSON(_ result: QueryResultSet) -> String {
-        var jsonRows: [[String: Any?]] = []
+        guard !result.rows.isEmpty else { return "[]" }
+        let names = result.columns.map(Self.jsonText)
+        let lines = result.rows.map { row in
+            "  {" + zip(names, zip(row, result.types)).map { "\($0): \(Self.jsonValue($1.0, type: $1.1))" }.joined(separator: ", ") + "}"
+        }
+        return "[\n" + lines.joined(separator: ",\n") + "\n]"
+    }
 
-        for row in result.rows {
-            var jsonRow: [String: Any?] = [:]
-            for (idx, column) in result.columns.enumerated() {
-                let value = row[idx]
-                // Try to parse numeric values
-                if let val = value {
-                    if let intVal = Int64(val) {
-                        jsonRow[column] = intVal
-                    } else if let doubleVal = Double(val) {
-                        jsonRow[column] = doubleVal
-                    } else if val.lowercased() == "true" {
-                        jsonRow[column] = true
-                    } else if val.lowercased() == "false" {
-                        jsonRow[column] = false
-                    } else {
-                        jsonRow[column] = val
-                    }
-                } else {
-                    jsonRow[column] = nil
-                }
+    private static func jsonValue(_ text: String?, type: String) -> String {
+        guard let text else { return "null" }
+        if type == "BOOLEAN" { return text }
+        // JSON has no infinite numbers and no NaN, and those are the ones that do not end with a digit.
+        guard isNumber(type), text.utf8.last.map((UInt8(ascii: "0")...UInt8(ascii: "9")).contains) == true else { return jsonText(text) }
+        // DuckDB writes a decimal without digits before the point as `.05`.
+        if text.hasPrefix(".") { return "0" + text }
+        return text.hasPrefix("-.") ? "-0" + text.dropFirst() : text
+    }
+
+    private static func jsonText(_ text: String) -> String {
+        var json = "\""
+        for scalar in text.unicodeScalars {
+            switch scalar {
+            case "\"": json += "\\\""
+            case "\\": json += "\\\\"
+            case "\n": json += "\\n"
+            case "\r": json += "\\r"
+            case "\t": json += "\\t"
+            case "\u{0}"..."\u{1F}": json += String(format: "\\u%04x", scalar.value)
+            default: json.unicodeScalars.append(scalar)
             }
-            jsonRows.append(jsonRow)
         }
-
-        // Convert to JSON string
-        do {
-            let data = try JSONSerialization.data(withJSONObject: jsonRows, options: [.prettyPrinted, .sortedKeys])
-            return String(data: data, encoding: .utf8) ?? "[]"
-        } catch {
-            return "[]"
-        }
+        return json + "\""
     }
 
     // MARK: - Markdown Format
@@ -83,24 +94,20 @@ public struct ResultFormatter {
         var widths: [Int] = result.columns.map { $0.count }
         for row in result.rows {
             for (idx, cell) in row.enumerated() {
-                let len = (cell ?? "NULL").count
+                let len = (cell ?? Self.markdownNull).count
                 widths[idx] = max(widths[idx], len)
             }
         }
 
         // Header row
         let header = "| " + result.columns.enumerated().map { idx, col in
-            col.padding(toLength: widths[idx], withPad: " ", startingAt: 0)
+            Self.padded(col, to: widths[idx])
         }.joined(separator: " | ") + " |"
         lines.append(header)
 
         // Separator row with alignment hints
         let separator = "|" + widths.enumerated().map { idx, width in
-            let type = result.types[idx].lowercased()
-            let isNumeric = type.contains("int") || type.contains("float") ||
-                           type.contains("double") || type.contains("decimal") ||
-                           type.contains("numeric")
-            if isNumeric {
+            if Self.isNumber(result.types[idx]) {
                 return String(repeating: "-", count: width + 1) + ":"
             } else {
                 return String(repeating: "-", count: width + 2)
@@ -111,8 +118,7 @@ public struct ResultFormatter {
         // Data rows
         for row in result.rows {
             let dataRow = "| " + row.enumerated().map { idx, cell in
-                let value = cell ?? "NULL"
-                return value.padding(toLength: widths[idx], withPad: " ", startingAt: 0)
+                Self.padded(cell ?? Self.markdownNull, to: widths[idx])
             }.joined(separator: " | ") + " |"
             lines.append(dataRow)
         }
@@ -124,6 +130,13 @@ public struct ResultFormatter {
         }
 
         return lines.joined(separator: "\n")
+    }
+
+    private static let markdownNull = "*NULL*"
+
+    /// `padding(toLength:)` counts in another way and cuts a text with an emoji.
+    private static func padded(_ text: String, to width: Int) -> String {
+        text + String(repeating: " ", count: max(0, width - text.count))
     }
 
     private func formatMarkdownHeader(_ columns: [String]) -> String {
@@ -142,20 +155,18 @@ public struct ResultFormatter {
 
         // Data rows
         for row in result.rows {
-            let csvRow = row.map { escapeCSV($0 ?? "") }.joined(separator: ",")
+            let csvRow = row.map { $0.map(escapeCSV) ?? "" }.joined(separator: ",")
             lines.append(csvRow)
         }
 
         return lines.joined(separator: "\n")
     }
 
+    /// Like DuckDB, an empty text is written as `""` and `NULL` as nothing.
     private func escapeCSV(_ value: String) -> String {
-        // If value contains comma, quote, or newline, wrap in quotes
-        if value.contains(",") || value.contains("\"") || value.contains("\n") {
-            let escaped = value.replacingOccurrences(of: "\"", with: "\"\"")
-            return "\"\(escaped)\""
-        }
-        return value
+        // Bytes, because Swift sees a carriage return and a line feed as one character.
+        guard value.isEmpty || value.utf8.contains(where: { ",\"\n\r".utf8.contains($0) }) else { return value }
+        return "\"\(value.replacingOccurrences(of: "\"", with: "\"\"", options: .literal))\""
     }
 }
 

@@ -154,6 +154,8 @@ After install, restart Claude Code / Claude Desktop to load the new MCP server.
 ]
 ```
 
+The type of the column decides: numbers and booleans are written as such, `NULL` is `null`, and values of every other type (text, dates, lists, structs, …) are strings as DuckDB writes them, such as `"2026-01-02"` or `"[1, 2]"`. Numbers keep all their digits. `inf` and `nan` are strings, because JSON has no such numbers.
+
 ### Markdown Format (Recommended for Reading)
 ```markdown
 | id | name  |
@@ -168,6 +170,8 @@ id,name
 1,Alice
 2,Bob
 ```
+
+`NULL` is `*NULL*` in Markdown. In CSV it is empty, and an empty text is `""`.
 
 ---
 
