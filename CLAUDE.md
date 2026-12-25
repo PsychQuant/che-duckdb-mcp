@@ -36,6 +36,7 @@ DuckDB 文檔查詢 + 資料庫操作的 MCP Server（Swift）。
 Sources/CheDuckDBMCP/
 ├── main.swift              # 進入點
 ├── Server.swift            # MCP Server 設定、tool 註冊
+├── ToolResponse.swift      # server 自己組的 JSON 回應，一律經過 JSONEncoder
 ├── Version.swift           # 版本常數
 ├── DatabaseManager/
 │   ├── DatabaseManager.swift   # DuckDB 連線、查詢、DDL/DML

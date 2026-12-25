@@ -134,17 +134,15 @@ struct ReadOnlyGuard {
 
     private static let notAQuery = DatabaseError.queryNotAllowed("""
         Only a single statement that reads is allowed: SELECT, WITH, FROM, VALUES, SHOW, DESCRIBE, SUMMARIZE, \
-        PIVOT with an IN list, EXPLAIN of one of these, or a PRAGMA that only reports. Use db_execute for everything else.
-        """)
+        PIVOT with an IN list, EXPLAIN of one of these, or a PRAGMA that only reports.
+        """, advice: "Use db_execute for everything else.")
 
     /// The query a reporting `PRAGMA` stands for, or nil when the text is not a `PRAGMA`.
     private static func queryForPragma(_ sql: String) throws -> String? {
         guard let pragma = StatementText.pragma(sql) else { return nil }
         guard let query = pragma.name.flatMap({ reportingPragmas[$0] }) else {
-            throw DatabaseError.queryNotAllowed("""
-                Only these PRAGMAs are allowed: \(reportingPragmas.keys.sorted().joined(separator: ", ")). \
-                Use db_execute for everything else.
-                """)
+            let allowed = reportingPragmas.keys.sorted().joined(separator: ", ")
+            throw DatabaseError.queryNotAllowed("Only these PRAGMAs are allowed: \(allowed).", advice: "Use db_execute for everything else.")
         }
         guard query.contains("%@") || pragma.argument.isEmpty else {
             throw DatabaseError.queryFailed("PRAGMA \(pragma.name ?? "") does not take an argument")

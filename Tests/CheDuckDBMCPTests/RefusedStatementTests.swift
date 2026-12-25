@@ -55,11 +55,11 @@ struct RefusedStatementTests {
     ], [false, true])
     func `A statement that is not a query is refused`(sql: String, readOnly: Bool) async throws {
         let error = try #require(try await expectRefused(sql, readOnly: readOnly))
-        guard case .queryNotAllowed(let reason) = error else {
+        guard case .queryNotAllowed(_, let advice) = error else {
             Issue.record("expected queryNotAllowed, got \(error)")
             return
         }
-        #expect(reason.contains("db_execute"))
+        #expect(advice.contains("db_execute"))
     }
 
     // spectra-scenario: read-only-queries / One statement that changes something / changes inside a query

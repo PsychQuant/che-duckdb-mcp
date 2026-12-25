@@ -198,15 +198,21 @@ struct ReadStatementTests {
             }
             for name in short {
                 let error = await #expect(throws: DatabaseError.self, "\(change); \(name)") { _ = try await manager.describeTable(name) }
-                let words = "\(try #require(error))"
+                let words = try #require(error?.errorDescription)
                 let isMissing = !change.hasPrefix("USE") && missing.contains(name)
                 #expect(words.contains("does not exist") == isMissing, "\(change); \(name): \(words)")
                 #expect(words.contains("database.schema.name") != isMissing, "\(change); \(name): \(words)")
                 #expect(isMissing || words.contains(name.contains("logs") ? "enable_logging()" : "nextval()"), "\(change); \(name): \(words)")
+                #expect(isMissing || words.contains("If \(name) is the name of a table or view"), "\(change); \(name): \(words)")
+                #expect(!words.contains("common table expression") && !words.contains("db_execute"), "\(change); \(name): \(words)")
             }
         }
         let error = await #expect(throws: DatabaseError.self) { _ = try await manager.describeTable("test.main.logs_") }
         #expect(!"\(try #require(error))".contains("database.schema.name"))
+        // No table or view has this name, but its last part is the name of something refused.
+        let nowhere = await #expect(throws: DatabaseError.self) { _ = try await manager.describeTable("test.nosuch.logs") }
+        let words = try #require(nowhere?.errorDescription)
+        #expect(words.contains("enable_logging()") && words.hasSuffix(" There is no table or view test.nosuch.logs."), "\(words)")
         #expect(try await manager.describeTable("test.main.t").map(\.name) == ["a", "b"])
         #expect(try await manager.scalar("SELECT last_value FROM duckdb_sequences() WHERE database_name = 'test'") == nil)
         #expect(try await manager.loggingIsOff())
@@ -222,9 +228,13 @@ struct ReadStatementTests {
             // The message has the reason too: a file has no such name, and neither has what does not exist.
             for name in ["columns", "p.columns", "t", "TABLES", "'\(db.file("rows.csv"))'", "nothing", "test.main.nothing"] {
                 let error = await #expect(throws: DatabaseError.self) { _ = try await manager.describeTable(name) }
-                let words = "\(try #require(error))"
+                let words = try #require(error?.errorDescription)
                 #expect(words.contains("The definition of columns names nextval() with its schema."), "\(change); \(name): \(words)")
-                #expect(words.contains("database.schema.name") == (name != "test.main.nothing"), "\(change); \(name): \(words)")
+                let isWhole = name == "test.main.nothing"
+                #expect(words.contains("If \(name) is the name of a table or view") != isWhole, "\(change); \(name): \(words)")
+                #expect(words.contains("database.schema.name") != isWhole, "\(change); \(name): \(words)")
+                #expect(words.contains("There is no table or view test.main.nothing.") == isWhole, "\(change); \(name): \(words)")
+                #expect(!words.contains("common table expression") && !words.contains("db_execute"), "\(change); \(name): \(words)")
             }
             #expect(try await manager.describeTable("test.p.columns").map(\.name) == ["mine"])
             #expect(try await manager.describeTable("test.main.t").map(\.name) == ["a", "b"])

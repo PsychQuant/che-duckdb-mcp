@@ -5,7 +5,7 @@ import MCP
 public class CheDuckDBMCPServer {
     private let server: Server
     private let transport: StdioTransport
-    private let docsManager = DocsManager()
+    private let docsManager: DocsManager
     private var searchEngine = SearchEngine()
     private let databaseManager = DatabaseManager()
     private let resultFormatter = ResultFormatter()
@@ -13,7 +13,17 @@ public class CheDuckDBMCPServer {
     /// All available tools
     private let tools: [Tool]
 
-    public init() async throws {
+    public convenience init() async throws {
+        // Initialize documentation and build search index
+        let docsManager = DocsManager()
+        try await docsManager.initialize()
+        await self.init(docsManager: docsManager)
+    }
+
+    /// Uses the documentation as it is, so that tests can call the tools without a network.
+    init(docsManager: DocsManager) async {
+        self.docsManager = docsManager
+
         // Define all tools
         tools = Self.defineTools()
 
@@ -26,10 +36,7 @@ public class CheDuckDBMCPServer {
 
         transport = StdioTransport()
 
-        // Initialize documentation and build search index
-        try await docsManager.initialize()
-        let allSections = await docsManager.getAllSections()
-        searchEngine.buildIndex(sections: allSections)
+        searchEngine.buildIndex(sections: await docsManager.getAllSections())
 
         // Register handlers
         await registerHandlers()
@@ -322,7 +329,7 @@ public class CheDuckDBMCPServer {
 
     // MARK: - Tool Execution
 
-    private func executeToolCall(_ params: CallTool.Parameters) async -> CallTool.Result {
+    func executeToolCall(_ params: CallTool.Parameters) async -> CallTool.Result {
         do {
             let result: String
             switch params.name {
@@ -454,13 +461,7 @@ public class CheDuckDBMCPServer {
 
         let sections = await docsManager.getAllSections()
         guard let functionDoc = searchEngine.findFunction(name: functionName, in: sections) else {
-            return """
-            {
-                "error": "Function not found",
-                "function_name": "\(functionName)",
-                "suggestion": "Try searching with search_docs for related documentation"
-            }
-            """
+            return try ToolResponse.functionNotFound(functionName)
         }
 
         return formatFunctionDocAsJSON(functionDoc)
@@ -470,12 +471,7 @@ public class CheDuckDBMCPServer {
         let sections = await docsManager.getAllSections()
         let functions = searchEngine.listFunctions(in: sections)
 
-        return """
-        {
-            "count": \(functions.count),
-            "functions": \(formatAsJSON(functions))
-        }
-        """
+        return try ToolResponse.json(["count": .int(functions.count), "functions": .array(functions.map(Value.string))])
     }
 
     private func handleGetSQLSyntax(_ arguments: [String: Value]?) async throws -> String {
@@ -486,13 +482,7 @@ public class CheDuckDBMCPServer {
 
         let sections = await docsManager.getAllSections()
         guard let syntaxDoc = searchEngine.findSQLSyntax(statement: statement, in: sections) else {
-            return """
-            {
-                "error": "SQL syntax not found",
-                "statement": "\(statement)",
-                "suggestion": "Try searching with search_docs for related documentation"
-            }
-            """
+            return try ToolResponse.syntaxNotFound(statement)
         }
 
         return formatSQLSyntaxDocAsJSON(syntaxDoc)
@@ -507,14 +497,12 @@ public class CheDuckDBMCPServer {
 
         let info = await docsManager.getDocInfo()
 
-        return """
-        {
+        return try ToolResponse.json([
             "success": true,
             "message": "Documentation refreshed successfully",
-            "total_section_count": \(info.totalSectionCount),
-            "sources_loaded": \(info.sources.count)
-        }
-        """
+            "total_section_count": .int(info.totalSectionCount),
+            "sources_loaded": .int(info.sources.count),
+        ])
     }
 
     private func handleGetDocInfo() async throws -> String {
@@ -538,17 +526,7 @@ public class CheDuckDBMCPServer {
         }
 
         try await databaseManager.connect(path: path, readOnly: readOnly)
-        let info = await databaseManager.getConnectionInfo()
-
-        return """
-        {
-            "success": true,
-            "message": "Connected successfully",
-            "path": \(info.path.map { "\"\($0)\"" } ?? "null"),
-            "is_in_memory": \(info.isInMemory),
-            "is_read_only": \(info.isReadOnly)
-        }
-        """
+        return try ToolResponse.connected(await databaseManager.getConnectionInfo())
     }
 
     private func handleDbQuery(_ arguments: [String: Value]?) async throws -> String {
@@ -579,12 +557,7 @@ public class CheDuckDBMCPServer {
 
         let affectedRows = try await databaseManager.execute(sql)
 
-        return """
-        {
-            "success": true,
-            "affected_rows": \(affectedRows)
-        }
-        """
+        return try ToolResponse.json(["success": true, "affected_rows": .int(affectedRows)])
     }
 
     private func handleDbListTables(_ arguments: [String: Value]?) async throws -> String {
@@ -649,12 +622,7 @@ public class CheDuckDBMCPServer {
         // Check if connected first
         let connInfo = await databaseManager.getConnectionInfo()
         if !connInfo.isConnected {
-            return """
-            {
-                "connected": false,
-                "message": "Not connected to any database. Use db_connect first."
-            }
-            """
+            return try ToolResponse.json(["connected": false, "message": "Not connected to any database. Use db_connect first."])
         }
 
         let info = try await databaseManager.getDatabaseInfo()
