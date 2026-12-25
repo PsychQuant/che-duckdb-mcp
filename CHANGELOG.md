@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `EXPLAIN` and the PRAGMAs that only report now work in `db_query` without the word `limit` in the text. Other PRAGMAs are refused.
 - `db_list_tables` and `db_info` read DuckDB's catalog and no longer a view of the database that is named `duckdb_views`.
 - `db_query` refuses statements it cannot check, such as `query('…')`, a `PIVOT` without an `IN` list, and views that another client created without SQL. The README has the list. It also refuses `nextval` and `setseed`; use `db_execute`.
-- `db_describe` still gives the columns of a view or table that `db_query` refuses, but only for its whole name, `database.schema.name`. For a shorter name it asks for the whole one.
+- `db_describe` still gives the columns of a view or table that `db_query` refuses, but only for its whole name, `database.schema.name`. For a shorter name the message says why it is refused and asks for the whole one.
 - When a query has two columns of the same name, DuckDB can add a suffix to the second (`a`, `a_1`).
 - Tables that `read_csv(…, store_rejects = true)` fills are gone after the call. To keep them, run the statement with `db_execute`.
 - The markdown output of a result that was cut off says that there are more rows, not how many.

@@ -272,10 +272,10 @@ public actor DatabaseManager {
             return try describe("DESCRIBE \(table)", lineOffset: nil)
         } catch let refusal as DatabaseError {
             // DuckDB plans a view to describe it. One that may not be planned can still be looked up.
-            guard case .queryNotAllowed = refusal, let name = try QueryParser.tableName(table) else { throw refusal }
+            guard case .queryNotAllowed(let reason) = refusal, let name = try QueryParser.tableName(table) else { throw refusal }
             guard name.isWhole else {
                 throw DatabaseError.queryNotAllowed("""
-                    \(table) is refused in a query. To see the columns of a table or view that is refused, write its whole name, \
+                    \(reason) If this is the name of a table or view, db_describe gives its columns for the whole name, \
                     database.schema.name.
                     """)
             }

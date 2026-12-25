@@ -188,16 +188,21 @@ struct ReadStatementTests {
             "test.p.\"a.b\"": ["from_other"], "test.p.\"c\"\"d\"": ["from_other"], "test.main.g": ["a", "n"],
         ]
         let short = ["drawn", "main.drawn", "test.drawn", "p.drawn", "other", "p.other", "test.other", "logs", "main.logs", "p.\"a.b\"", "\"c\"\"d\"", "p.\"c\"\"d\"", "g", "main.g"]
+        // DuckDB plans what uses `nextval` without its schema, so it looks for the name first, and on this search path it does not
+        // find these. All others are refused.
+        let missing: Set = ["drawn", "main.drawn", "p.drawn"]
         for change in ["USE main", "USE test.p", "SET search_path = 'system.information_schema'", "BEGIN"] {
             _ = try await manager.execute(change)
             for (name, expected) in columns {
                 #expect(try await manager.describeTable(name).map(\.name) == expected, "\(change); \(name)")
             }
-            // DuckDB does not find some of these, depending on the search path. Then it says so itself, or the whole name is asked for.
             for name in short {
                 let error = await #expect(throws: DatabaseError.self, "\(change); \(name)") { _ = try await manager.describeTable(name) }
                 let words = "\(try #require(error))"
-                #expect(words.contains("database.schema.name") || words.contains("does not exist"), "\(change); \(name): \(words)")
+                let isMissing = !change.hasPrefix("USE") && missing.contains(name)
+                #expect(words.contains("does not exist") == isMissing, "\(change); \(name): \(words)")
+                #expect(words.contains("database.schema.name") != isMissing, "\(change); \(name): \(words)")
+                #expect(isMissing || words.contains(name.contains("logs") ? "enable_logging()" : "nextval()"), "\(change); \(name): \(words)")
             }
         }
         let error = await #expect(throws: DatabaseError.self) { _ = try await manager.describeTable("test.main.logs_") }
@@ -213,9 +218,12 @@ struct ReadStatementTests {
         let manager = try await db.connect()
         for change in ["USE main", "SET search_path = 'system.information_schema'"] {
             _ = try await manager.execute(change)
-            for name in ["columns", "p.columns", "t", "TABLES"] {
+            // The message has the reason too: a file has no such name, and neither has what does not exist.
+            for name in ["columns", "p.columns", "t", "TABLES", "'\(db.file("rows.csv"))'", "nothing", "test.main.nothing"] {
                 let error = await #expect(throws: DatabaseError.self) { _ = try await manager.describeTable(name) }
-                #expect("\(try #require(error))".contains("database.schema.name"), "\(change); \(name)")
+                let words = "\(try #require(error))"
+                #expect(words.contains("The definition of columns names nextval() with its schema."), "\(change); \(name): \(words)")
+                #expect(words.contains("database.schema.name") == (name != "test.main.nothing"), "\(change); \(name): \(words)")
             }
             #expect(try await manager.describeTable("test.p.columns").map(\.name) == ["mine"])
             #expect(try await manager.describeTable("test.main.t").map(\.name) == ["a", "b"])
