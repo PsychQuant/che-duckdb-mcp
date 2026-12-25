@@ -103,6 +103,7 @@ final class DocsLoadingTests {
     }
 
     // spectra-scenario: docs-source-management / No documentation at the start / only the cache
+    // spectra-scenario: docs-source-management / Cache metadata is read on startup
     @Test func `Without network the cache is used, also when its metadata cannot be read`() async throws {
         try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
         try "# Cached\n\n## Window functions\n\ntext\n".write(to: cache.appendingPathComponent("duckdb-docs.md"), atomically: true, encoding: .utf8)
