@@ -169,6 +169,18 @@ The decision SHALL be the same each time the same text is sent to the same datab
 - **WHEN** `db_describe` gets `numbered`, `main.numbered` or `test.o.numbered`
 - **THEN** the first fails with a message that asks for `database.schema.name`, and the others return the columns of the view they name
 
+##### Example: a refused view in another schema
+
+- **GIVEN** the database of the examples with a view `only_main` and, in the schema `p`, a view `only_p`, whose definitions name `system.main.nextval('s')`
+- **WHEN** `db_describe` gets `only_main`, `test.only_main`, `p.only_p`, `test.p.only_p`, `only_p` and `test.only_p`
+- **THEN** the first four return the columns of the view, and the last two fail with DuckDB's message that they do not exist; after `USE test.p` the last two return the columns, and `test.only_main` does not exist
+
+##### Example: a refused view with a name of DuckDB
+
+- **GIVEN** the database of the examples with a view `p.duckdb_views` whose definition names `system.main.nextval('s')`
+- **WHEN** `db_describe` gets `duckdb_views` or `test.p.duckdb_views`
+- **THEN** the first fails with a message that asks for `database.schema.name`, because DuckDB has a view with this name too, and the second returns the columns
+
 ##### Example: what db_describe describes
 
 - **GIVEN** the database of the examples
@@ -276,14 +288,16 @@ Some statements can lead past the check, so `db_query` SHALL refuse the followin
 - A macro with the name of a function that has a side effect, whatever the macro does. In a transaction the user opened, a temporary macro of the user with such a name is used instead, unless the name is written with its schema.
 - A view whose definition DuckDB does not give, because a client created it without SQL.
 - When such a view exists, or a definition that names a function with side effects with its schema, such as `system.main.nextval('s')`:
-  - every table and view that has the name of that view or table in any schema, or of the database it is in, every macro that has the name of that macro in any schema, and everything whose definition uses such a name;
+  - every table, view and common table expression that has the name of that view or table in any schema, or of the database it is in, every macro that has the name of that macro in any schema, and everything whose definition uses such a name;
   - every statement, when that view or table has the name of a view of DuckDB, or that macro the name of a function of DuckDB, because DuckDB can use it in any statement;
   - `query_table()`, `pragma_show()`, `pragma_table_info()`, the PRAGMAs `show` and `table_info`, the built-in macros that use them, such as `histogram()`, and everything whose definition names one of these functions with its schema.
+
+  A common table expression is refused with such a name because the server does not work out which of the two the name means. It can be read when it gets another name, and the message SHALL say so.
 - A `PIVOT` without an `IN` list, which DuckDB turns into several statements.
 - A `PRAGMA` that is not one of `collations`, `database_list`, `database_size`, `metadata_info`, `platform`, `show`, `show_databases`, `show_tables`, `show_tables_expanded`, `table_info`, `user_agent` and `version`.
 - A text with a NUL character.
 
-`db_describe` SHALL refuse the same statements as `query`, and those that DuckDB's `DESCRIBE` does not accept in parentheses, such as `EXPLAIN` and `PRAGMA`. It SHALL describe a table or view of the user that is refused in a query too, without planning it. When the name it gets for one fits more than one table or view, it SHALL refuse and ask for `database.schema.name`; it SHALL NOT choose one.
+`db_describe` SHALL refuse the same statements as `query`, and those that DuckDB's `DESCRIBE` does not accept in parentheses, such as `EXPLAIN` and `PRAGMA`. It SHALL describe a table or view of the user that is refused in a query too, without planning it, when DuckDB finds it by the name that was given. When that name fits more than one table or view, it SHALL refuse and ask for `database.schema.name`; it SHALL NOT choose one. A name without a schema fits every table and view with that name, those of DuckDB in `main` and `pg_catalog` included, and `x.t` fits every `t` in a schema `x` or in a database `x`.
 
 #### Scenario: A read that cannot be checked
 
@@ -313,6 +327,12 @@ Some statements can lead past the check, so `db_query` SHALL refuse the followin
 - **GIVEN** the database of the examples with a view on `system.main.nextval('s')`
 - **WHEN** `db_query` gets `FROM t`, `SHOW TABLES`, `SUMMARIZE t` and `FROM 'rows.csv'`, and then `FROM query_table('t')`, `PRAGMA table_info('t')` and `FROM histogram('t', a)`
 - **THEN** the first four return rows, and the others fail with the message that something in the database cannot be checked
+
+##### Example: a common table expression with the name of a refused view
+
+- **GIVEN** the database of the examples with a view `direct` on `system.main.nextval('s')`
+- **WHEN** `db_query` gets `WITH direct AS (SELECT 1 AS a) SELECT * FROM direct`, and then the same with the name `mine` in place of `direct`
+- **THEN** the first call fails with a message that says to give the common table expression another name, and the second returns 1 row
 
 ##### Example: next to a function named with its schema, with names of the other kind
 
