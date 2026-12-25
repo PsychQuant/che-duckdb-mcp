@@ -281,7 +281,7 @@ public class CheDuckDBMCPServer {
                     "properties": .object([
                         "table": .object([
                             "type": .string("string"),
-                            "description": .string("Name of a table or view to describe, or a file name in single quotes")
+                            "description": .string("Name of a table or view to describe, or a file name in single quotes. One that db_query refuses needs its whole name, database.schema.name")
                         ]),
                         "query": .object([
                             "type": .string("string"),

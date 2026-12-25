@@ -123,7 +123,7 @@ struct NameLookupTests {
         for sql in ["FROM t", "FROM \"資料\"", "SELECT a FROM test.main.t", "SHOW TABLES", "SHOW ALL TABLES", "SUMMARIZE t", "SELECT 'nextval' AS query", "FROM duckdb_views()", "FROM '\(db.file("rows.csv"))'"] {
             #expect(try await manager.query(sql).rowCount >= 1, "\(sql)")
         }
-        #expect(try await manager.describeTable("on_that").map(\.name) == ["n"])
+        #expect(try await manager.describeTable("test.main.on_that").map(\.name) == ["n"])
         // These get a name as a text. What it leads to is not known before the query runs.
         for sql in ["FROM query_table('t')", "PRAGMA table_info('t')", "PRAGMA show(t)", "FROM histogram('t', a)"] {
             let error = await #expect(throws: CheDuckDBMCP.DatabaseError.self) { _ = try await manager.query(sql) }

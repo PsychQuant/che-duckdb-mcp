@@ -179,7 +179,7 @@ id,name
    - 可能只是讀取，但也拒絕：
      - `query('…')`、`json_serialize_plan('…')`、`json_execute_serialized_sql(…)`，它們以文字收到敘述；
      - 沒有 `IN` 清單的 `PIVOT`、上面沒有列出的 PRAGMA、含 NUL 字元的文字；
-     - 對會被拒絕的對象下 `DESCRIBE`、`SHOW`、`SUMMARIZE` 或 `EXPLAIN`，以及 DuckDB 規劃時用到、但實際上不會執行到被拒絕對象的敘述（把檢視表或資料表的名稱交給 `db_describe` 仍可看到欄位；有同名的對象時，請寫成 `database.schema.name`）；
+     - 對會被拒絕的對象下 `DESCRIBE`、`SHOW`、`SUMMARIZE` 或 `EXPLAIN`，以及 DuckDB 規劃時用到、但實際上不會執行到被拒絕對象的敘述（把被拒絕的檢視表或資料表的完整名稱 `database.schema.name` 交給 `db_describe`，仍可看到欄位）；
      - 與有副作用的函式同名的巨集；
      - 其他 client 不經 SQL 建立的檢視表。
    - 資料庫裡有定義把有副作用的函式連同 schema 寫出來（例如 `system.main.nextval('s')`），或有不經 SQL 建立的檢視表時，另外拒絕：

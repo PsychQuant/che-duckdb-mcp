@@ -67,8 +67,15 @@ enum QueryParser {
         return names
     }
 
+    /// The name of a table or view with A-Z as a-z. What is not written is empty.
+    struct TableName {
+        let catalog, schema, name: String
+        /// Only such a name means the same table or view whatever the search path and the attached databases are.
+        var isWhole: Bool { !catalog.isEmpty && !schema.isEmpty }
+    }
+
     /// The parts of the name of a table or view, or nil when the text is something else.
-    static func tableName(_ text: String) throws -> (catalog: String, schema: String, name: String)? {
+    static func tableName(_ text: String) throws -> TableName? {
         guard (try? isOneQuery("TABLE \(text)")) == true else { return nil }
         let row = try connection.get().textRows("""
             SELECT json_extract_string(source, '$.catalog_name'), json_extract_string(source, '$.schema_name'),
@@ -76,7 +83,7 @@ enum QueryParser {
             FROM (SELECT json_extract(json_serialize_sql($1::VARCHAR), '$.statements[0].node.from_table') AS source)
             """, text: "TABLE \(text)")[0]
         guard row[3] == "BASE_TABLE", let name = row[2] else { return nil }
-        return (folded(row[0] ?? ""), folded(row[1] ?? ""), folded(name))
+        return TableName(catalog: folded(row[0] ?? ""), schema: folded(row[1] ?? ""), name: folded(name))
     }
 
     /// DuckDB compares names with A-Z as a-z and leaves other letters as they are.

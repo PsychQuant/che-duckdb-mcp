@@ -264,20 +264,22 @@ public actor DatabaseManager {
     }
 
     /// Describe a table's structure
-    /// - Parameter table: Table name (optionally schema-qualified) or a quoted file name
+    /// - Parameter table: Table name (optionally schema-qualified) or a quoted file name. What a query refuses is described
+    ///   only by its whole name, `database.schema.name`.
     /// - Returns: Column information
     public func describeTable(_ table: String) async throws -> [ColumnInfo] {
         do {
             return try describe("DESCRIBE \(table)", lineOffset: nil)
         } catch let refusal as DatabaseError {
             // DuckDB plans a view to describe it. One that may not be planned can still be looked up.
-            guard case .queryNotAllowed = refusal else { throw refusal }
-            guard let columns = try read({ try $0.columnsInCatalog(of: table) }) else {
+            guard case .queryNotAllowed = refusal, let name = try QueryParser.tableName(table) else { throw refusal }
+            guard name.isWhole else {
                 throw DatabaseError.queryNotAllowed("""
-                    \(table) is refused in a query, and more than one table or view has this name. To describe one of them, \
-                    write it as database.schema.name.
+                    \(table) is refused in a query. To see the columns of a table or view that is refused, write its whole name, \
+                    database.schema.name.
                     """)
             }
+            let columns = try read { try $0.columnsInCatalog(of: name) }
             guard !columns.isEmpty else { throw refusal }
             return columns.map { ColumnInfo(name: $0[0] ?? "", type: $0[1] ?? "", nullable: $0[2] == "YES") }
         }

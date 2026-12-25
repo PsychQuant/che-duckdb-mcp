@@ -91,7 +91,7 @@ struct RefusedStatementTests {
         let db = try await TemporaryDatabase(extraSetup: ["CREATE SEQUENCE s", "CREATE VIEW drawn AS FROM range(nextval('s'))"])
         let manager = try await db.connect()
         let before = try await State(db, manager)
-        #expect(try await manager.describeTable("drawn").map(\.name) == ["range"])
+        #expect(try await manager.describeTable("test.main.drawn").map(\.name) == ["range"])
         for sql in ["SHOW ALL TABLES", "FROM information_schema.columns", "FROM duckdb_views()", "FROM duckdb_columns()"] {
             #expect(try await manager.query(sql).rowCount >= 1)
         }

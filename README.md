@@ -179,7 +179,7 @@ id,name
    - Refused although they may only read:
      - `query('…')`, `json_serialize_plan('…')` and `json_execute_serialized_sql(…)`, which get a statement as a text;
      - a `PIVOT` without `IN`, PRAGMAs other than those above, and a text with a NUL character;
-     - `DESCRIBE`, `SHOW`, `SUMMARIZE` or `EXPLAIN` of something refused, and a statement in which something refused is planned but would not run (`db_describe` gives the columns of a refused view or table by its name; when others have the same name, write `database.schema.name`);
+     - `DESCRIBE`, `SHOW`, `SUMMARIZE` or `EXPLAIN` of something refused, and a statement in which something refused is planned but would not run (`db_describe` still gives the columns of a refused view or table when it gets the whole name, `database.schema.name`);
      - a macro with the name of a function that has a side effect;
      - views that another client created without SQL.
    - If a definition in the database names a function with side effects with its schema, such as `system.main.nextval('s')`, or if there is a view without SQL, these are refused too:

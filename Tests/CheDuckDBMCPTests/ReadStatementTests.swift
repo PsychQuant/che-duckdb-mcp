@@ -132,7 +132,7 @@ struct ReadStatementTests {
         for sql in ["SELECT b FROM t", "SELECT a AS b FROM t WHERE b <> 'b'", "FROM help", "SELECT 'b' AS query", "SHOW help"] {
             #expect(try await manager.query(sql).rowCount >= 1)
         }
-        for name in ["numbered", "main.Numbered", "test.numbered", "test.main.\"numbered\"; -- c"] {
+        for name in ["test.main.numbered", "Test.main.Numbered", "test.main.\"numbered\"; -- c"] {
             #expect(try await manager.describeTable(name).map { "\($0.name) \($0.type)" } == ["id BIGINT", "a INTEGER"])
         }
         await #expect(throws: DatabaseError.self) { _ = try await manager.query("SELECT b()") }
@@ -170,60 +170,65 @@ struct ReadStatementTests {
         for sql in queries { #expect(try await manager.query(sql).rowCount >= 1) }
     }
 
-    // spectra-scenario: read-only-queries / Statements that read / a refused view with a name that others have
-    @Test func `A refused view is described when its name fits nothing else`() async throws {
+    // spectra-scenario: read-only-queries / Statements that read / a refused view with a short name
+    /// Which table or view a short name means depends on the search path, the attached databases and the views of DuckDB. It is
+    /// not guessed: the answer is the same each time, and it never shows the columns of something else.
+    @Test func `A refused view is described by its whole name only`() async throws {
         let db = try await TemporaryDatabase(extraSetup: [
-            "CREATE SEQUENCE s", "CREATE SCHEMA o", "CREATE SCHEMA p", "CREATE VIEW numbered AS SELECT nextval('s') AS n",
-            "CREATE VIEW o.numbered AS SELECT nextval('s') AS in_o", "CREATE VIEW p.other AS SELECT nextval('s') AS in_p",
+            "CREATE SEQUENCE s", "CREATE SCHEMA p", "CREATE VIEW drawn AS SELECT nextval('s') AS n", "CREATE VIEW p.drawn AS SELECT nextval('s') AS in_p",
+            "CREATE VIEW p.other AS SELECT system.main.nextval('s') AS from_other", "CREATE VIEW logs AS SELECT 1 AS n FROM system.main.enable_logging()",
+            "CREATE VIEW p.\"a.b\" AS FROM p.other", "CREATE VIEW p.\"c\"\"d\" AS FROM p.other", "CREATE TABLE g (a INTEGER, n BIGINT GENERATED ALWAYS AS (system.main.nextval('s')))",
         ])
         let manager = try await db.connect()
-        for change in ["USE main", "USE p", "SET search_path = 'o,p'", "BEGIN"] {
+        // DuckDB takes `other` for the table `other.main.x`.
+        _ = try await manager.execute("ATTACH ':memory:' AS other (DEFAULT_TABLE 'x')")
+        _ = try await manager.execute("CREATE TABLE other.main.x AS SELECT 1 AS from_default")
+        let columns = [
+            "test.main.drawn": ["n"], "TEST.P.Drawn": ["in_p"], "test.p.other": ["from_other"], "\"test\".\"main\".\"logs\"": ["n"],
+            "test.p.\"a.b\"": ["from_other"], "test.p.\"c\"\"d\"": ["from_other"], "test.main.g": ["a", "n"],
+        ]
+        let short = ["drawn", "main.drawn", "test.drawn", "p.drawn", "other", "p.other", "test.other", "logs", "main.logs", "p.\"a.b\"", "\"c\"\"d\"", "p.\"c\"\"d\"", "g", "main.g"]
+        for change in ["USE main", "USE test.p", "SET search_path = 'system.information_schema'", "BEGIN"] {
             _ = try await manager.execute(change)
-            // Which of the two DuckDB would take depends on the search path. It is not guessed, so it is the same each time.
-            let error = await #expect(throws: DatabaseError.self) { _ = try await manager.describeTable("numbered") }
-            #expect("\(try #require(error))".contains("database.schema.name"))
-            #expect(try await manager.describeTable("main.numbered").map(\.name) == ["n"])
-            #expect(try await manager.describeTable("test.o.numbered").map(\.name) == ["in_o"])
-            #expect(try await manager.describeTable("p.other").map(\.name) == ["in_p"])
-            await #expect(throws: DatabaseError.self) { _ = try await manager.query("FROM p.other") }
-        }
-        #expect(try await manager.describeTable("other").map(\.name) == ["in_p"])
-    }
-
-    // spectra-scenario: read-only-queries / Statements that read / a refused view in another schema
-    /// These are refused before DuckDB looks for the name, because their definition names a function with its schema.
-    @Test func `A refused view is described only by a name with which DuckDB finds it`() async throws {
-        let db = try await TemporaryDatabase(extraSetup: [
-            "CREATE SEQUENCE s", "CREATE SCHEMA p", "CREATE VIEW only_main AS SELECT system.main.nextval('s') AS in_main", "CREATE VIEW p.only_p AS SELECT system.main.nextval('s') AS in_p",
-            "CREATE VIEW logs AS SELECT 1 AS n FROM system.main.enable_logging()", "CREATE VIEW p.\"a.b\" AS FROM p.only_p", "CREATE VIEW \"c\"\"d\" AS FROM only_main",
-        ])
-        let manager = try await db.connect()
-        for (change, found, notFound) in [
-            ("USE main", ["only_main": "in_main", "test.only_main": "in_main"], ["only_p", "test.only_p"]),
-            ("USE test.p", ["only_p": "in_p", "test.only_p": "in_p"], ["test.only_main"]),
-            ("BEGIN", ["only_p": "in_p", "test.only_p": "in_p"], ["test.only_main"]),
-        ] {
-            _ = try await manager.execute(change)
-            for (name, column) in found.merging(["p.only_p": "in_p", "test.p.only_p": "in_p", "main.only_main": "in_main", "main.logs": "n", "p.\"a.b\"": "in_p", "main.\"c\"\"d\"": "in_main"], uniquingKeysWith: { $1 }) {
-                #expect(try await manager.describeTable(name).map(\.name) == [column], "\(change); \(name)")
+            for (name, expected) in columns {
+                #expect(try await manager.describeTable(name).map(\.name) == expected, "\(change); \(name)")
             }
-            for name in notFound {
+            // DuckDB does not find some of these, depending on the search path. Then it says so itself, or the whole name is asked for.
+            for name in short {
                 let error = await #expect(throws: DatabaseError.self, "\(change); \(name)") { _ = try await manager.describeTable(name) }
                 let words = "\(try #require(error))"
-                #expect(words.contains("does not exist") && !words.contains("pragma"), "\(change); \(name): \(words)")
+                #expect(words.contains("database.schema.name") || words.contains("does not exist"), "\(change); \(name): \(words)")
             }
         }
-        #expect(try await manager.scalar("SELECT last_value FROM duckdb_sequences()") == nil)
+        let error = await #expect(throws: DatabaseError.self) { _ = try await manager.describeTable("test.main.logs_") }
+        #expect(!"\(try #require(error))".contains("database.schema.name"))
+        #expect(try await manager.describeTable("test.main.t").map(\.name) == ["a", "b"])
+        #expect(try await manager.scalar("SELECT last_value FROM duckdb_sequences() WHERE database_name = 'test'") == nil)
         #expect(try await manager.loggingIsOff())
     }
 
-    // spectra-scenario: read-only-queries / Statements that read / a refused view with a name of DuckDB
-    @Test func `A refused view is not described in place of a view of DuckDB`() async throws {
-        let db = try await TemporaryDatabase(extraSetup: ["CREATE SEQUENCE s", "CREATE SCHEMA p", "CREATE VIEW p.duckdb_views AS SELECT system.main.nextval('s') AS mine"])
+    /// A definition with a name of DuckDB makes every statement be refused, and then every short name.
+    @Test func `A view with a name of DuckDB is described by its whole name only`() async throws {
+        let db = try await TemporaryDatabase(extraSetup: ["CREATE SEQUENCE s", "CREATE SCHEMA p", "CREATE VIEW p.columns AS SELECT system.main.nextval('s') AS mine"])
         let manager = try await db.connect()
-        let error = await #expect(throws: DatabaseError.self) { _ = try await manager.describeTable("duckdb_views") }
-        #expect("\(try #require(error))".contains("database.schema.name"))
-        #expect(try await manager.describeTable("test.p.duckdb_views").map(\.name) == ["mine"])
+        for change in ["USE main", "SET search_path = 'system.information_schema'"] {
+            _ = try await manager.execute(change)
+            for name in ["columns", "p.columns", "t", "TABLES"] {
+                let error = await #expect(throws: DatabaseError.self) { _ = try await manager.describeTable(name) }
+                #expect("\(try #require(error))".contains("database.schema.name"), "\(change); \(name)")
+            }
+            #expect(try await manager.describeTable("test.p.columns").map(\.name) == ["mine"])
+            #expect(try await manager.describeTable("test.main.t").map(\.name) == ["a", "b"])
+        }
+    }
+
+    /// Next to refused ones, a short name of a table or view that is not refused is enough.
+    @Test func `Short names of other tables and views are described`() async throws {
+        let db = try await TemporaryDatabase(extraSetup: ["CREATE SEQUENCE s", "CREATE SCHEMA p", "CREATE VIEW p.numbered AS SELECT system.main.nextval('s') AS n", "CREATE VIEW fine AS SELECT a FROM t"])
+        let manager = try await db.connect()
+        for (name, columns) in [("t", ["a", "b"]), ("main.t", ["a", "b"]), ("test.t", ["a", "b"]), ("fine", ["a"]), ("test.main.fine", ["a"])] {
+            #expect(try await manager.describeTable(name).map(\.name) == columns, "\(name)")
+        }
     }
 
     @Test func `An error of db_describe does not show the statement of the tool`() async throws {
@@ -264,10 +269,12 @@ struct ReadStatementTests {
                 #expect(try await manager.execute(left) == 0)
                 #expect(try await manager.rowsInT() == "3")
             }
-            // Nor when the query fails before it reads the file, which leaves the transaction open.
-            await #expect(throws: DatabaseError.self) { _ = try await manager.query("SELECT nothing FROM errors") }
+            // Nor when the query fails after DuckDB has made the tables, with an error that leaves the transaction open.
+            let other = "FROM read_csv('\(db.file("bad.csv"))', columns = {'a': 'INTEGER'}, header = true, store_rejects = true, rejects_table = 'other')"
+            await #expect(throws: DatabaseError.self) { _ = try await manager.query("FROM errors UNION ALL \(other)") }
             #expect(try await manager.execute(left) == 0)
-            // After an error while it reads the file, DuckDB itself ends the transaction, so nothing has to be taken out.
+            #expect(try await manager.rowsInT() == "3")
+            // This error ends the transaction, and the `ROLLBACK` takes everything back.
             await #expect(throws: DatabaseError.self) { _ = try await manager.query("SELECT error(a::VARCHAR) FROM errors") }
             await #expect(throws: DatabaseError.self) { _ = try await manager.execute(left) }
             _ = try await manager.execute("ROLLBACK")
@@ -335,7 +342,7 @@ struct ReadStatementTests {
             await #expect(throws: DatabaseError.self) { _ = try await manager.query(sql) }
         }
         #expect(try await manager.query("SELECT * FROM d").columns == ["a", "b", "c"])
-        #expect(try await manager.describeTable("v").map(\.name) == ["n"])
+        #expect(try await manager.describeTable("test.main.v").map(\.name) == ["n"])
         #expect(try await manager.rowsInT() == "3")
         _ = try await manager.execute("COMMIT")
         #expect(try await manager.scalar("SELECT last_value FROM duckdb_sequences()") == before)
