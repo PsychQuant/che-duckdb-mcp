@@ -8,9 +8,11 @@ How deep a statement can be, and what happens when it is deeper.
 
 ### Requirement: Deep statements do not end the server
 
-The depth of a statement SHALL NOT end the server, as long as DuckDB's own limit for it, `max_expression_depth`, has its default of 1000. `db_query`, `db_describe` and `db_execute` SHALL run a statement within the limit, as DuckDB counts the levels. For a deeper one they SHALL return DuckDB's error, and the server SHALL go on. `db_connect` SHALL open and close a file whose definitions are that deep.
+The depth of a query or statement SHALL NOT end the server, as long as DuckDB's own limit for it, `max_expression_depth`, has its default of 1000. `db_query`, `db_describe` and `db_execute` SHALL run a statement within the limit, as DuckDB counts the levels. For a deeper one they SHALL return DuckDB's error, and the server SHALL go on. `db_connect` SHALL open and close a file whose definitions are that deep.
 
-One case is left, because DuckDB starts threads of its own with a small stack: turning the definition of a table with a `CHECK` of about 950 levels or more into text, which `db_list_tables`, `db_info` and functions such as `duckdb_tables()` do, can still end the server.
+This requirement does not cover the threads that DuckDB starts itself, which have a stack of 512 KB. They work with the expressions in the definition of a table: they bind generated columns when rows are inserted, and turn every definition into text when tables are listed and when `db_query` or `db_describe` look for side effects. In a release build a generated column with 600 levels ended the server at an insert, and a `CHECK`, a `DEFAULT` or a generated column with 950 levels at a query or a list. With 400 levels nothing did.
+
+When the system has no thread left, the tools SHALL do the work on the thread at hand, where the depth is not covered either.
 
 This requirement does not limit the memory and the time that a statement takes. Some deep statements, such as a list nested hundreds of levels deep, need gigabytes.
 
@@ -46,5 +48,5 @@ This requirement does not limit the memory and the time that a statement takes. 
 ##### Example: in a file that was not closed
 
 - **GIVEN** a file with a table whose `CHECK` has 900 nested calls, left behind by a server that was ended
-- **WHEN** `db_connect` opens it, `SELECT 42` runs, and the file is closed
+- **WHEN** `db_connect` opens it, and the file is closed
 - **THEN** each of them works
