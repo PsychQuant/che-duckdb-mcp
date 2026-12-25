@@ -154,7 +154,7 @@ The decision SHALL be the same each time the same text is sent to the same datab
 ##### Example: a view that is refused in a query
 
 - **GIVEN** the database of the examples with a view `numbered` that calls `nextval`
-- **WHEN** `db_describe` gets `numbered`
+- **WHEN** `db_describe` gets `test.main.numbered`
 - **THEN** its columns are returned, and the sequence has not moved
 
 ##### Example: a common table expression that nothing uses
@@ -163,23 +163,11 @@ The decision SHALL be the same each time the same text is sent to the same datab
 - **WHEN** `db_query` gets `WITH w AS (FROM enable_logging()) SELECT * FROM t`, which DuckDB runs without looking at `w`
 - **THEN** the 3 rows of `t` are returned and logging is still off; with `w` in the last `FROM` the call fails
 
-##### Example: a refused view with a name that others have
+##### Example: a refused view with a short name
 
-- **GIVEN** the database of the examples with views `numbered` and `o.numbered` that call `nextval`, and any search path
-- **WHEN** `db_describe` gets `numbered`, `main.numbered` or `test.o.numbered`
-- **THEN** the first fails with a message that asks for `database.schema.name`, and the others return the columns of the view they name
-
-##### Example: a refused view in another schema
-
-- **GIVEN** the database of the examples with a view `only_main` and, in the schema `p`, a view `only_p`, whose definitions name `system.main.nextval('s')`
-- **WHEN** `db_describe` gets `only_main`, `test.only_main`, `p.only_p`, `test.p.only_p`, `only_p` and `test.only_p`
-- **THEN** the first four return the columns of the view, and the last two fail with DuckDB's message that they do not exist; after `USE test.p` the last two return the columns, and `test.only_main` does not exist
-
-##### Example: a refused view with a name of DuckDB
-
-- **GIVEN** the database of the examples with a view `p.duckdb_views` whose definition names `system.main.nextval('s')`
-- **WHEN** `db_describe` gets `duckdb_views` or `test.p.duckdb_views`
-- **THEN** the first fails with a message that asks for `database.schema.name`, because DuckDB has a view with this name too, and the second returns the columns
+- **GIVEN** the database of the examples with a view `p.other` whose definition names `system.main.nextval('s')`, an attached database `other` whose default table is `x`, and any search path
+- **WHEN** `db_describe` gets `other`, `p.other`, `test.other` or `test.p.other`
+- **THEN** the first three fail with a message that asks for `database.schema.name`, and the last one returns the columns of the view
 
 ##### Example: what db_describe describes
 
@@ -297,7 +285,7 @@ Some statements can lead past the check, so `db_query` SHALL refuse the followin
 - A `PRAGMA` that is not one of `collations`, `database_list`, `database_size`, `metadata_info`, `platform`, `show`, `show_databases`, `show_tables`, `show_tables_expanded`, `table_info`, `user_agent` and `version`.
 - A text with a NUL character.
 
-`db_describe` SHALL refuse the same statements as `query`, and those that DuckDB's `DESCRIBE` does not accept in parentheses, such as `EXPLAIN` and `PRAGMA`. It SHALL describe a table or view of the user that is refused in a query too, without planning it, when DuckDB finds it by the name that was given. When that name fits more than one table or view, it SHALL refuse and ask for `database.schema.name`; it SHALL NOT choose one. A name without a schema fits every table and view with that name, those of DuckDB in `main` and `pg_catalog` included, and `x.t` fits every `t` in a schema `x` or in a database `x`.
+`db_describe` SHALL refuse the same statements as `query`, and those that DuckDB's `DESCRIBE` does not accept in parentheses, such as `EXPLAIN` and `PRAGMA`. It SHALL give the columns of a table or view that is refused in a query too, from DuckDB's catalog and without planning it, but only for the whole name `database.schema.name`. For a shorter name of something refused it SHALL fail with a message that asks for the whole name, and SHALL show no columns: what a short name means is not worked out here. The names of other tables and views can be short.
 
 #### Scenario: A read that cannot be checked
 
