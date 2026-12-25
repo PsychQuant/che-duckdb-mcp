@@ -7,15 +7,16 @@ public actor DocsManager {
     private static let docsURL = "https://blobs.duckdb.org/docs/duckdb-docs.md"
 
     /// Cache directory
-    private static let cacheDir: URL = {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        return home.appendingPathComponent(".cache/che-duckdb-mcp")
-    }()
+    private let cacheDir: URL
 
     /// Cache file paths
-    private static let llmsCacheFile: URL = { cacheDir.appendingPathComponent("llms.txt") }()
-    private static let docsCacheFile: URL = { cacheDir.appendingPathComponent("duckdb-docs.md") }()
-    private static let metadataFile: URL = { cacheDir.appendingPathComponent("cache-meta.json") }()
+    private var llmsCacheFile: URL { cacheDir.appendingPathComponent("llms.txt") }
+    private var docsCacheFile: URL { cacheDir.appendingPathComponent("duckdb-docs.md") }
+    private var metadataFile: URL { cacheDir.appendingPathComponent("cache-meta.json") }
+
+    /// How a document is downloaded; tests use no network.
+    public typealias Fetch = @Sendable (URLRequest) async throws -> (Data, URLResponse)
+    private let fetch: Fetch
 
     /// Source identifier constants
     private static let llmsSourceName = "llms.txt"
@@ -23,6 +24,9 @@ public actor DocsManager {
 
     /// Parsed documentation sections (from both sources)
     private var sections: [Section] = []
+
+    /// The search index of these sections
+    private(set) var searchEngine = SearchEngine()
 
     /// Per-source raw content
     private var llmsContent: String = ""
@@ -42,15 +46,33 @@ public actor DocsManager {
     /// Whether documentation is loaded
     private var isLoaded: Bool = false
 
+    /// The loading that runs now. Calls that come in the meantime wait for it and do not start another one.
+    private var loading: Task<Void, Error>?
+
     // MARK: - Public Interface
 
-    public init() {}
+    public init(
+        cacheDir: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/che-duckdb-mcp"),
+        fetch: @escaping Fetch = { try await URLSession.shared.data(for: $0) }
+    ) {
+        self.cacheDir = cacheDir
+        self.fetch = fetch
+    }
 
-    /// Initialize and load documentation
-    public func initialize() async throws {
-        try loadCacheMetadata()
-        try await loadAllSources()
-        isLoaded = true
+    /// Load the documentation unless it is there. After a failure the next call tries again.
+    public func ensureLoaded() async throws {
+        if isLoaded { return }
+        let task = loading ?? Task {
+            defer { loading = nil }
+            loadCacheMetadata()
+            try await loadAllSources()
+        }
+        loading = task
+        do {
+            try await task.value
+        } catch {
+            throw DocsError.notLoaded(reason: error.localizedDescription)
+        }
     }
 
     /// Get documentation info (per-source)
@@ -60,7 +82,7 @@ public actor DocsManager {
         if !llmsContent.isEmpty {
             sources.append(SourceInfo(
                 source: Self.llmsURL,
-                cachePath: Self.llmsCacheFile.path,
+                cachePath: llmsCacheFile.path,
                 lastUpdated: llmsLastUpdated,
                 sectionCount: llmsSectionCount,
                 contentSize: llmsContent.count
@@ -70,7 +92,7 @@ public actor DocsManager {
         if !docsContent.isEmpty {
             sources.append(SourceInfo(
                 source: Self.docsURL,
-                cachePath: Self.docsCacheFile.path,
+                cachePath: docsCacheFile.path,
                 lastUpdated: docsLastUpdated,
                 sectionCount: docsSectionCount,
                 contentSize: docsContent.count
@@ -88,7 +110,11 @@ public actor DocsManager {
     public func refresh() async throws {
         // Clear existing metadata to force re-download
         cacheMetadata = CacheMetadata()
-        try await loadAllSources()
+        do {
+            try await loadAllSources()
+        } catch {
+            throw DocsError.notLoaded(reason: error.localizedDescription)
+        }
     }
 
     /// Get all sections
@@ -185,13 +211,13 @@ public actor DocsManager {
         var allSections: [Section] = []
 
         // Ensure cache directory exists
-        try FileManager.default.createDirectory(at: Self.cacheDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
 
         // Load llms.txt (lightweight, load first)
         do {
             let content = try await loadSource(
                 url: Self.llmsURL,
-                cacheFile: Self.llmsCacheFile,
+                cacheFile: llmsCacheFile,
                 sourceKey: Self.llmsSourceName
             )
             llmsContent = content
@@ -211,7 +237,7 @@ public actor DocsManager {
         do {
             let content = try await loadSource(
                 url: Self.docsURL,
-                cacheFile: Self.docsCacheFile,
+                cacheFile: docsCacheFile,
                 sourceKey: Self.docsSourceName
             )
             docsContent = content
@@ -222,7 +248,7 @@ public actor DocsManager {
             allSections.append(contentsOf: parsed)
         } catch {
             // If duckdb-docs.md fails, try cache
-            if let cached = try? String(contentsOf: Self.docsCacheFile, encoding: .utf8) {
+            if let cached = try? String(contentsOf: docsCacheFile, encoding: .utf8) {
                 logWarning("Failed to update duckdb-docs.md, using cached version: \(error.localizedDescription)")
                 docsContent = cached
                 var parsed = parser.parse(cached)
@@ -231,7 +257,8 @@ public actor DocsManager {
                 allSections.append(contentsOf: parsed)
             } else if allSections.isEmpty {
                 // No sources available at all
-                throw DocsError.downloadFailed
+                logWarning("Failed to load duckdb-docs.md: \(error.localizedDescription)")
+                throw error
             } else {
                 logWarning("Failed to load duckdb-docs.md: \(error.localizedDescription)")
                 docsContent = ""
@@ -240,6 +267,8 @@ public actor DocsManager {
         }
 
         sections = allSections
+        searchEngine.buildIndex(sections: allSections)
+        isLoaded = true
     }
 
     /// Load a single source with conditional HTTP caching
@@ -264,7 +293,7 @@ public actor DocsManager {
         }
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await fetch(request)
 
             guard let httpResponse = response as? HTTPURLResponse else {
                 throw DocsError.downloadFailed
@@ -302,20 +331,23 @@ public actor DocsManager {
                 logWarning("Network error for \(sourceKey), using cache: \(error.localizedDescription)")
                 return try String(contentsOf: cacheFile, encoding: .utf8)
             }
-            throw DocsError.downloadFailed
+            throw error
         }
     }
 
     // MARK: - Private: Cache Metadata
 
-    private func loadCacheMetadata() throws {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: Self.metadataFile.path) else { return }
+    private func loadCacheMetadata() {
+        guard let data = try? Data(contentsOf: metadataFile) else { return }
 
-        let data = try Data(contentsOf: Self.metadataFile)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        cacheMetadata = try decoder.decode(CacheMetadata.self, from: data)
+        do {
+            cacheMetadata = try decoder.decode(CacheMetadata.self, from: data)
+        } catch {
+            // Only needed to ask whether the documents changed.
+            logWarning("Ignoring cache-meta.json: \(error.localizedDescription)")
+        }
     }
 
     private func saveCacheMetadata() throws {
@@ -323,7 +355,7 @@ public actor DocsManager {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(cacheMetadata)
-        try data.write(to: Self.metadataFile, options: .atomic)
+        try data.write(to: metadataFile, options: .atomic)
     }
 
     // MARK: - Private: Helpers
@@ -436,7 +468,7 @@ public enum DocsError: Error, LocalizedError {
     case invalidURL
     case downloadFailed
     case invalidContent
-    case notLoaded
+    case notLoaded(reason: String)
     case sectionNotFound
 
     public var errorDescription: String? {
@@ -447,8 +479,11 @@ public enum DocsError: Error, LocalizedError {
             return "Failed to download documentation"
         case .invalidContent:
             return "Invalid documentation content"
-        case .notLoaded:
-            return "Documentation not loaded"
+        case .notLoaded(let reason):
+            return """
+                The DuckDB documentation has not been downloaded yet. The next call of a documentation tool tries again. \
+                The database tools work without it. (Download: \(reason))
+                """
         case .sectionNotFound:
             return "Section not found"
         }

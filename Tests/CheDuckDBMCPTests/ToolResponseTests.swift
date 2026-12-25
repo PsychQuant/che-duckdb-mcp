@@ -4,7 +4,7 @@ import Testing
 @testable import CheDuckDBMCP
 
 /// The answers the server puts together itself have to be JSON, whatever text of the user is in them. The tools are called as
-/// a client calls them, without documentation.
+/// a client calls them.
 struct ToolResponseTests {
     private func answer(_ server: CheDuckDBMCPServer, _ tool: String, _ arguments: [String: Value] = [:]) async throws -> String {
         let result = await server.executeToolCall(.init(name: tool, arguments: arguments))
@@ -28,7 +28,7 @@ struct ToolResponseTests {
         let end = try #require(name.lastIndex { $0 == "/" || $0 == "\\" })
         try FileManager.default.createDirectory(atPath: folder.path + "/" + name[..<end], withIntermediateDirectories: true)
 
-        let server = await CheDuckDBMCPServer(docsManager: DocsManager())
+        let server = await CheDuckDBMCPServer(docsManager: .withoutNetwork())
         let connected = try await answer(server, "db_connect", ["path": .string(path)])
         let fields = try object(connected)
         #expect(fields["path"] as? String == path)
@@ -43,7 +43,7 @@ struct ToolResponseTests {
     // spectra-scenario: tool-responses / Text of the user in an answer / documentation that was not found
     @Test(arguments: ["no\"such\\fn", "a\nb", "\", \"error\": \"x"])
     func `What was not found is given back as it was given`(name: String) async throws {
-        let server = await CheDuckDBMCPServer(docsManager: DocsManager())
+        let server = await CheDuckDBMCPServer(docsManager: .withoutNetwork())
         let function = try object(try await answer(server, "get_function_docs", ["function_name": .string(name)]))
         #expect(function["function_name"] as? String == name)
         #expect(function["error"] as? String == "Function not found")
@@ -54,7 +54,7 @@ struct ToolResponseTests {
     }
 
     @Test func `The other answers keep their fields`() async throws {
-        let server = await CheDuckDBMCPServer(docsManager: DocsManager())
+        let server = await CheDuckDBMCPServer(docsManager: .withoutNetwork())
         #expect(try object(try await answer(server, "db_info"))["connected"] as? Bool == false)
         let connected = try object(try await answer(server, "db_connect"))
         #expect(connected["path"] is NSNull && connected["is_in_memory"] as? Bool == true)

@@ -233,7 +233,7 @@ id,name
 | 問題 | 解決方案 |
 |------|----------|
 | Server disconnected | 重新編譯 `swift build -c release` |
-| 文檔載入失敗 | 檢查網路連線，或使用 `refresh_docs` 強制更新 |
+| 訊息說文檔還沒下載（has not been downloaded yet） | 檢查網路連線。下次呼叫文檔工具時會再試一次；資料庫工具不受影響 |
 | 資料庫連線失敗 | 確認檔案路徑正確且有讀取權限 |
 
 ---
