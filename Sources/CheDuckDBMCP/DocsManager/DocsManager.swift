@@ -18,6 +18,9 @@ public actor DocsManager {
     public typealias Fetch = @Sendable (URLRequest) async throws -> (Data, URLResponse)
     private let fetch: Fetch
 
+    /// Where warnings go: stderr, because stdout belongs to MCP.
+    private let warn: @Sendable (String) -> Void
+
     /// Source identifier constants
     private static let llmsSourceName = "llms.txt"
     private static let docsSourceName = "duckdb-docs.md"
@@ -28,17 +31,15 @@ public actor DocsManager {
     /// The search index of these sections
     private(set) var searchEngine = SearchEngine()
 
-    /// Per-source raw content
-    private var llmsContent: String = ""
-    private var docsContent: String = ""
+    /// One of the two documents
+    private struct Document {
+        var content = ""
+        var sections: [Section] = []
+        var lastUpdated: Date?
+    }
 
-    /// Per-source section counts
-    private var llmsSectionCount: Int = 0
-    private var docsSectionCount: Int = 0
-
-    /// Per-source last update times
-    private var llmsLastUpdated: Date?
-    private var docsLastUpdated: Date?
+    private var llms = Document()
+    private var docs = Document()
 
     /// Cache metadata for conditional HTTP
     private var cacheMetadata: CacheMetadata = CacheMetadata()
@@ -46,56 +47,70 @@ public actor DocsManager {
     /// Whether documentation is loaded
     private var isLoaded: Bool = false
 
-    /// The loading that runs now. Calls that come in the meantime wait for it and do not start another one.
+    /// The loading that runs now. There is only one at a time.
     private var loading: Task<Void, Error>?
+
+    /// How many calls wait for a loading now.
+    private(set) var waiting = 0
 
     // MARK: - Public Interface
 
     public init(
         cacheDir: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/che-duckdb-mcp"),
-        fetch: @escaping Fetch = { try await URLSession.shared.data(for: $0) }
+        fetch: @escaping Fetch = { try await URLSession.shared.data(for: $0) },
+        warn: @escaping @Sendable (String) -> Void = { FileHandle.standardError.write(Data("[WARNING] \($0)\n".utf8)) }
     ) {
         self.cacheDir = cacheDir
         self.fetch = fetch
+        self.warn = warn
     }
 
     /// Load the documentation unless it is there. After a failure the next call tries again.
     public func ensureLoaded() async throws {
         if isLoaded { return }
-        let task = loading ?? Task {
-            defer { loading = nil }
-            loadCacheMetadata()
-            try await loadAllSources()
-        }
-        loading = task
         do {
-            try await task.value
+            try await wait(for: loading ?? startLoading(force: false))
         } catch {
             throw DocsError.notLoaded(reason: error.localizedDescription)
         }
+    }
+
+    private func startLoading(force: Bool) -> Task<Void, Error> {
+        let task = Task {
+            defer { loading = nil }
+            try await loadAllSources(force: force)
+        }
+        loading = task
+        return task
+    }
+
+    private func wait(for task: Task<Void, Error>) async throws {
+        waiting += 1
+        defer { waiting -= 1 }
+        try await task.value
     }
 
     /// Get documentation info (per-source)
     public func getDocInfo() -> DocInfo {
         var sources: [SourceInfo] = []
 
-        if !llmsContent.isEmpty {
+        if !llms.content.isEmpty {
             sources.append(SourceInfo(
                 source: Self.llmsURL,
                 cachePath: llmsCacheFile.path,
-                lastUpdated: llmsLastUpdated,
-                sectionCount: llmsSectionCount,
-                contentSize: llmsContent.count
+                lastUpdated: llms.lastUpdated,
+                sectionCount: llms.sections.count,
+                contentSize: llms.content.count
             ))
         }
 
-        if !docsContent.isEmpty {
+        if !docs.content.isEmpty {
             sources.append(SourceInfo(
                 source: Self.docsURL,
                 cachePath: docsCacheFile.path,
-                lastUpdated: docsLastUpdated,
-                sectionCount: docsSectionCount,
-                contentSize: docsContent.count
+                lastUpdated: docs.lastUpdated,
+                sectionCount: docs.sections.count,
+                contentSize: docs.content.count
             ))
         }
 
@@ -106,14 +121,16 @@ public actor DocsManager {
         )
     }
 
-    /// Force refresh documentation from all sources
+    /// Download both documents again. What was loaded before stays in use when that fails.
     public func refresh() async throws {
-        // Clear existing metadata to force re-download
-        cacheMetadata = CacheMetadata()
+        // A loading that runs already may have asked before the documents changed.
+        while let loading { try? await wait(for: loading) }
         do {
-            try await loadAllSources()
+            try await wait(for: startLoading(force: true))
         } catch {
-            throw DocsError.notLoaded(reason: error.localizedDescription)
+            throw isLoaded
+                ? DocsError.notRefreshed(reason: error.localizedDescription)
+                : DocsError.notLoaded(reason: error.localizedDescription)
         }
     }
 
@@ -201,78 +218,57 @@ public actor DocsManager {
 
     /// Get raw content (combined)
     public func getRawContent() -> String {
-        docsContent
+        docs.content
     }
 
     // MARK: - Private: Source Loading
 
-    private func loadAllSources() async throws {
-        let parser = MarkdownParser()
-        var allSections: [Section] = []
+    /// Changes what is loaded only at the end, in one step: calls use it while this waits for the network.
+    private func loadAllSources(force: Bool) async throws {
+        if !isLoaded { loadCacheMetadata() }
 
-        // Ensure cache directory exists
-        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-
-        // Load llms.txt (lightweight, load first)
+        // llms.txt first, because it is small. The documentation can be used without it.
+        var newLlms: Document?
         do {
-            let content = try await loadSource(
-                url: Self.llmsURL,
-                cacheFile: llmsCacheFile,
-                sourceKey: Self.llmsSourceName
-            )
-            llmsContent = content
-            llmsLastUpdated = cacheMetadata.entries[Self.llmsSourceName]?.downloadedAt ?? Date()
-            var parsed = parser.parse(content)
-            for i in parsed.indices { parsed[i].source = Self.llmsSourceName }
-            llmsSectionCount = parsed.count
-            allSections.append(contentsOf: parsed)
+            newLlms = try await loadSource(url: Self.llmsURL, cacheFile: llmsCacheFile, sourceKey: Self.llmsSourceName, force: force)
         } catch {
-            // llms.txt failure is non-fatal
-            logWarning("Failed to load llms.txt: \(error.localizedDescription)")
-            llmsContent = ""
-            llmsSectionCount = 0
+            warn("Failed to load llms.txt: \(error.localizedDescription)")
         }
 
-        // Load duckdb-docs.md (full documentation)
+        var newDocs: Document?
         do {
-            let content = try await loadSource(
-                url: Self.docsURL,
-                cacheFile: docsCacheFile,
-                sourceKey: Self.docsSourceName
-            )
-            docsContent = content
-            docsLastUpdated = cacheMetadata.entries[Self.docsSourceName]?.downloadedAt ?? Date()
-            var parsed = parser.parse(content)
-            for i in parsed.indices { parsed[i].source = Self.docsSourceName }
-            docsSectionCount = parsed.count
-            allSections.append(contentsOf: parsed)
+            newDocs = try await loadSource(url: Self.docsURL, cacheFile: docsCacheFile, sourceKey: Self.docsSourceName, force: force)
         } catch {
-            // If duckdb-docs.md fails, try cache
-            if let cached = try? String(contentsOf: docsCacheFile, encoding: .utf8) {
-                logWarning("Failed to update duckdb-docs.md, using cached version: \(error.localizedDescription)")
-                docsContent = cached
-                var parsed = parser.parse(cached)
-                for i in parsed.indices { parsed[i].source = Self.docsSourceName }
-                docsSectionCount = parsed.count
-                allSections.append(contentsOf: parsed)
-            } else if allSections.isEmpty {
-                // No sources available at all
-                logWarning("Failed to load duckdb-docs.md: \(error.localizedDescription)")
+            warn("Failed to load duckdb-docs.md: \(error.localizedDescription)")
+            if !force, let cached = try? cachedDocument(docsCacheFile, sourceKey: Self.docsSourceName) {
+                warn("Using the cached duckdb-docs.md")
+                newDocs = cached
+            } else if newLlms?.sections.isEmpty ?? true {
                 throw error
-            } else {
-                logWarning("Failed to load duckdb-docs.md: \(error.localizedDescription)")
-                docsContent = ""
-                docsSectionCount = 0
             }
         }
 
-        sections = allSections
-        searchEngine.buildIndex(sections: allSections)
+        llms = newLlms ?? llms
+        docs = newDocs ?? docs
+        sections = llms.sections + docs.sections
+        searchEngine.buildIndex(sections: sections)
         isLoaded = true
     }
 
-    /// Load a single source with conditional HTTP caching
-    private func loadSource(url urlString: String, cacheFile: URL, sourceKey: String) async throws -> String {
+    private func document(_ content: String, sourceKey: String, lastUpdated: Date?) -> Document {
+        var sections = MarkdownParser().parse(content)
+        for i in sections.indices { sections[i].source = sourceKey }
+        return Document(content: content, sections: sections, lastUpdated: lastUpdated)
+    }
+
+    private func cachedDocument(_ file: URL, sourceKey: String) throws -> Document {
+        let content = try String(contentsOf: file, encoding: .utf8)
+        let written = try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date
+        return document(content, sourceKey: sourceKey, lastUpdated: cacheMetadata.entries[sourceKey]?.downloadedAt ?? written)
+    }
+
+    /// Load a single source with conditional HTTP caching; `force` downloads it whether it changed or not, and never uses the cache.
+    private func loadSource(url urlString: String, cacheFile: URL, sourceKey: String, force: Bool) async throws -> Document {
         guard let url = URL(string: urlString) else {
             throw DocsError.invalidURL
         }
@@ -283,7 +279,7 @@ public actor DocsManager {
 
         // Build conditional request
         var request = URLRequest(url: url)
-        if hasCachedFile, let entry = entry {
+        if !force, hasCachedFile, let entry = entry {
             if let etag = entry.etag {
                 request.setValue(etag, forHTTPHeaderField: "If-None-Match")
             }
@@ -301,7 +297,7 @@ public actor DocsManager {
 
             if httpResponse.statusCode == 304 {
                 // Not modified — use cache
-                return try String(contentsOf: cacheFile, encoding: .utf8)
+                return try cachedDocument(cacheFile, sourceKey: sourceKey)
             }
 
             guard httpResponse.statusCode == 200 else {
@@ -312,24 +308,27 @@ public actor DocsManager {
                 throw DocsError.invalidContent
             }
 
-            // Save to cache
-            try content.write(to: cacheFile, atomically: true, encoding: .utf8)
-
-            // Update metadata
             var newEntry = CacheMetadata.CacheEntry(downloadedAt: Date())
             newEntry.etag = httpResponse.value(forHTTPHeaderField: "ETag")
             newEntry.lastModified = httpResponse.value(forHTTPHeaderField: "Last-Modified")
-            cacheMetadata.entries[sourceKey] = newEntry
-            try saveCacheMetadata()
+            do {
+                try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                try content.write(to: cacheFile, atomically: true, encoding: .utf8)
+                cacheMetadata.entries[sourceKey] = newEntry
+                try saveCacheMetadata()
+            } catch {
+                // The document is here; only the next start has to download it again.
+                warn("Cannot cache \(sourceKey): \(error.localizedDescription)")
+            }
 
-            return content
+            return document(content, sourceKey: sourceKey, lastUpdated: newEntry.downloadedAt)
         } catch let error as DocsError {
             throw error
         } catch {
             // Network error — fall back to cache if available
-            if hasCachedFile {
-                logWarning("Network error for \(sourceKey), using cache: \(error.localizedDescription)")
-                return try String(contentsOf: cacheFile, encoding: .utf8)
+            if !force, hasCachedFile {
+                warn("Network error for \(sourceKey), using cache: \(error.localizedDescription)")
+                return try cachedDocument(cacheFile, sourceKey: sourceKey)
             }
             throw error
         }
@@ -338,15 +337,15 @@ public actor DocsManager {
     // MARK: - Private: Cache Metadata
 
     private func loadCacheMetadata() {
-        guard let data = try? Data(contentsOf: metadataFile) else { return }
-
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         do {
-            cacheMetadata = try decoder.decode(CacheMetadata.self, from: data)
+            cacheMetadata = try decoder.decode(CacheMetadata.self, from: Data(contentsOf: metadataFile))
+        } catch CocoaError.fileReadNoSuchFile {
+            // Nothing was downloaded yet.
         } catch {
             // Only needed to ask whether the documents changed.
-            logWarning("Ignoring cache-meta.json: \(error.localizedDescription)")
+            warn("Ignoring cache-meta.json: \(error.localizedDescription)")
         }
     }
 
@@ -359,11 +358,6 @@ public actor DocsManager {
     }
 
     // MARK: - Private: Helpers
-
-    private func logWarning(_ message: String) {
-        // Log to stderr so it doesn't interfere with MCP stdio
-        FileHandle.standardError.write(Data("[WARNING] \(message)\n".utf8))
-    }
 
     private func extractSnippet(from content: String, around query: String, contextChars: Int = 100) -> String {
         guard let range = content.lowercased().range(of: query) else {
@@ -469,6 +463,7 @@ public enum DocsError: Error, LocalizedError {
     case downloadFailed
     case invalidContent
     case notLoaded(reason: String)
+    case notRefreshed(reason: String)
     case sectionNotFound
 
     public var errorDescription: String? {
@@ -484,6 +479,8 @@ public enum DocsError: Error, LocalizedError {
                 The DuckDB documentation has not been downloaded yet. The next call of a documentation tool tries again. \
                 The database tools work without it. (Download: \(reason))
                 """
+        case .notRefreshed(let reason):
+            return "The DuckDB documentation could not be downloaded again. What was loaded before is still used. (Download: \(reason))"
         case .sectionNotFound:
             return "Section not found"
         }

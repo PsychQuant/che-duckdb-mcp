@@ -4,17 +4,23 @@ import Testing
 @testable import CheDuckDBMCP
 
 /// The server without its documentation. Nothing here uses the network or the cache of the user.
+@Suite(.timeLimit(.minutes(1)))
 final class DocsLoadingTests {
-    /// Stands in for the network. It fails until `isUp` is set.
+    /// Stands in for the network. It fails until `isUp` is set. What it sends names the version, and has that as its ETag.
     private actor Network {
-        var isUp = false
-        private(set) var requests = 0
-        private var waiting: [CheckedContinuation<Void, Never>] = []
+        private var isUp: Bool
         private var answers: Bool
+        private var version = "v1"
+        private(set) var requests: [URLRequest] = []
+        private var waiting: [CheckedContinuation<Void, Never>] = []
 
-        init(answers: Bool = true) { self.answers = answers }
+        init(isUp: Bool = false, answers: Bool = true) {
+            self.isUp = isUp
+            self.answers = answers
+        }
 
-        func setUp() { isUp = true }
+        func setUp(_ isUp: Bool = true) { self.isUp = isUp }
+        func publish(_ version: String) { self.version = version }
 
         /// Lets the requests that got no answer until now go on.
         func answer() {
@@ -24,21 +30,43 @@ final class DocsLoadingTests {
         }
 
         func data(for request: URLRequest) async throws -> (Data, URLResponse) {
-            requests += 1
+            requests.append(request)
             if !answers { await withCheckedContinuation { waiting.append($0) } }
             guard isUp, let url = request.url else { throw URLError(.notConnectedToInternet) }
-            let text = "# DuckDB\n\n## SELECT statement\n\nReads rows of \(url.lastPathComponent).\n"
-            return (Data(text.utf8), try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["ETag": "x"])))
+            let known = request.value(forHTTPHeaderField: "If-None-Match") == version
+            let text = """
+                # DuckDB
+
+                ## SELECT statement
+
+                Reads rows. This is \(version) of \(url.lastPathComponent).
+
+                ## sum(arg)
+
+                `sum(arg)` adds up.
+
+                """
+            let headers = ["ETag": version, "Last-Modified": "date of \(version)"]
+            return (known ? Data() : Data(text.utf8), try #require(HTTPURLResponse(url: url, statusCode: known ? 304 : 200, httpVersion: nil, headerFields: headers)))
         }
     }
 
+    private final class Warnings: @unchecked Sendable {
+        private let lock = NSLock()
+        private var texts: [String] = []
+        func add(_ text: String) { lock.withLock { texts.append(text) } }
+        func contains(_ text: String) -> Bool { lock.withLock { texts.contains { $0.contains(text) } } }
+    }
+
+    private let warnings = Warnings()
     private let folder = FileManager.default.temporaryDirectory.appendingPathComponent("che-duckdb-mcp-tests-\(UUID().uuidString)")
     private var cache: URL { folder.appendingPathComponent("cache") }
+    private var metadata: URL { cache.appendingPathComponent("cache-meta.json") }
 
     deinit { try? FileManager.default.removeItem(at: folder) }
 
     private func docs(_ network: Network) -> DocsManager {
-        DocsManager(cacheDir: cache) { try await network.data(for: $0) }
+        DocsManager(cacheDir: cache, fetch: { try await network.data(for: $0) }, warn: { [warnings] in warnings.add($0) })
     }
 
     private func call(_ server: CheDuckDBMCPServer, _ tool: String, _ arguments: [String: Value] = [:]) async throws -> (text: String, failed: Bool) {
@@ -47,77 +75,173 @@ final class DocsLoadingTests {
         return (text, result.isError == true)
     }
 
-    private let docsCalls: [(String, [String: Value])] = [
-        ("search_docs", ["query": "select"]), ("list_sections", [:]), ("get_section", ["title": "SELECT"]),
-        ("get_function_docs", ["function_name": "sum"]), ("list_functions", [:]), ("get_sql_syntax", ["statement": "SELECT"]), ("refresh_docs", [:]),
+    /// Each documentation tool, and what its answer has when the documentation is there. `get_doc_info` is the last one.
+    private static let docsCalls: [(tool: String, arguments: [String: Value], answer: String)] = [
+        ("search_docs", ["query": "rows"], "SELECT statement"), ("list_sections", [:], "SELECT statement"),
+        ("get_section", ["title": "SELECT"], "Reads rows."), ("get_function_docs", ["function_name": "sum"], "adds up"),
+        ("list_functions", [:], "\"sum\""), ("get_sql_syntax", ["statement": "SELECT"], "Reads rows."),
+        ("refresh_docs", [:], "\"sources_loaded\" : 2"), ("get_doc_info", [:], "\"isLoaded\" : true"),
     ]
 
     // spectra-scenario: docs-source-management / No documentation at the start / no network and no cache
     @Test func `Without network and cache the database tools work and the documentation tools say what is missing`() async throws {
-        let network = Network()
-        let server = await CheDuckDBMCPServer(docsManager: docs(network))
+        let server = await CheDuckDBMCPServer(docsManager: docs(Network()))
         #expect(try await call(server, "db_connect").failed == false)
         #expect(try await call(server, "db_query", ["sql": "SELECT 42 AS a"]).text.contains("42"))
-        for (tool, arguments) in docsCalls {
+        for (tool, arguments, _) in Self.docsCalls.dropLast() {
             let answer = try await call(server, tool, arguments)
             #expect(answer.failed, "\(tool): \(answer.text)")
             #expect(answer.text.contains("has not been downloaded yet"), "\(tool): \(answer.text)")
         }
         let info = try await call(server, "get_doc_info")
         #expect(!info.failed && info.text.contains("\"isLoaded\" : false"), "\(info.text)")
+        #expect(!warnings.contains("cache-meta.json"))
     }
 
     // spectra-scenario: docs-source-management / No documentation at the start / the network comes back
-    @Test(arguments: [0, 1, 2, 3, 4, 5, 6])
+    @Test(arguments: docsCalls.indices)
     func `The next call of a documentation tool tries again`(index: Int) async throws {
         let network = Network()
-        let manager = docs(network)
-        let server = await CheDuckDBMCPServer(docsManager: manager)
-        #expect(try await call(server, "search_docs", ["query": "select"]).failed)
+        let server = await CheDuckDBMCPServer(docsManager: docs(network))
+        #expect(try await call(server, "search_docs", ["query": "rows"]).failed)
         await network.setUp()
-        let (tool, arguments) = docsCalls[index]
+        let (tool, arguments, expected) = Self.docsCalls[index]
         let answer = try await call(server, tool, arguments)
-        #expect(!answer.failed, "\(tool): \(answer.text)")
-        let requests = await network.requests
-        // The index is there too, and nothing is downloaded again.
-        #expect(try await call(server, "search_docs", ["query": "select"]).text.contains("SELECT statement"))
-        #expect(try await call(server, "get_doc_info").text.contains("\"isLoaded\" : true"))
-        #expect(await network.requests == requests)
+        #expect(!answer.failed && answer.text.contains(expected), "\(tool): \(answer.text)")
+        let requests = await network.requests.count
+        // The others have it too, and nothing is downloaded again.
+        for (tool, arguments, expected) in Self.docsCalls where tool != "refresh_docs" {
+            let answer = try await call(server, tool, arguments)
+            #expect(!answer.failed && answer.text.contains(expected), "\(tool): \(answer.text)")
+        }
+        #expect(await network.requests.count == requests)
     }
 
     // spectra-scenario: docs-source-management / No documentation at the start / a network that does not answer
     @Test func `The database tools do not wait for a network that does not answer`() async throws {
-        let network = Network(answers: false)
-        let server = await CheDuckDBMCPServer(docsManager: docs(network))
+        let network = Network(isUp: true, answers: false)
+        let manager = docs(network)
+        let server = await CheDuckDBMCPServer(docsManager: manager)
         #expect(try await call(server, "db_connect").failed == false)
         #expect(try await call(server, "db_query", ["sql": "SELECT 42 AS a"]).text.contains("42"))
-        // Calls that come while the documentation is loading wait for that one.
-        async let first = call(server, "search_docs", ["query": "select"])
+        async let first = call(server, "search_docs", ["query": "rows"])
         async let second = call(server, "list_sections")
-        while await network.requests == 0 { await Task.yield() }
-        await network.setUp()
+        // These two and the loading at the start
+        while await manager.waiting < 3 { await Task.yield() }
+        #expect(await network.requests.count == 1)
         await network.answer()
         #expect(try await first.text.contains("SELECT statement"))
-        #expect(try await second.failed == false)
-        #expect(await network.requests == 2)
+        #expect(try await second.text.contains("SELECT statement"))
+        #expect(await network.requests.count == 2)
+    }
+
+    // spectra-scenario: docs-source-management / Documentation is downloaded again / while it is loading
+    @Test func `A refresh waits for the loading at the start and its documents stay`() async throws {
+        let network = Network(answers: false)
+        let manager = docs(network)
+        let server = await CheDuckDBMCPServer(docsManager: manager)
+        async let refresh = call(server, "refresh_docs")
+        while await manager.waiting < 2 { await Task.yield() }
+        // Time for a download that should not start yet
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await network.requests.count == 1)
+        await network.setUp()
+        await network.publish("v2")
+        await network.answer()
+        #expect(try await refresh.text.contains("\"sources_loaded\" : 2"))
+        #expect(await network.requests.map { $0.url?.lastPathComponent } == ["llms.txt", "duckdb-docs.md", "llms.txt", "duckdb-docs.md"])
+        let info = await manager.getDocInfo()
+        #expect(info.totalSectionCount == 6 && info.sources.map(\.sectionCount) == [3, 3], "\(info)")
+        #expect(await manager.getAllSections().filter { $0.content.contains("This is v2 of") }.count == 2)
+    }
+
+    // spectra-scenario: docs-source-management / Documentation is downloaded again / it changed, and then the network is gone
+    @Test(arguments: [true, false])
+    func `A refresh downloads both documents, and one that fails changes nothing`(cacheIsThere: Bool) async throws {
+        let network = Network(isUp: true)
+        let manager = docs(network)
+        let server = await CheDuckDBMCPServer(docsManager: manager)
+        try await manager.ensureLoaded()
+        await network.publish("v2")
+        #expect(try await call(server, "refresh_docs").failed == false)
+        #expect(await network.requests.allSatisfy { $0.value(forHTTPHeaderField: "If-None-Match") == nil })
+        #expect(try await call(server, "get_section", ["title": "SELECT"]).text.contains("This is v2 of"))
+
+        await network.setUp(false)
+        if !cacheIsThere { try FileManager.default.removeItem(at: cache) }
+        let before = try await call(server, "get_doc_info").text
+        let answer = try await call(server, "refresh_docs")
+        #expect(answer.failed && answer.text.contains("What was loaded before is still used"), "\(answer.text)")
+        #expect(try await call(server, "get_doc_info").text == before)
+        #expect(try await call(server, "get_section", ["title": "SELECT"]).text.contains("This is v2 of"))
+    }
+
+    // spectra-scenario: docs-source-management / Cache metadata is read on startup
+    @Test func `The next start asks only whether the documents changed`() async throws {
+        let network = Network(isUp: true)
+        try await docs(network).ensureLoaded()
+        let manager = docs(network)
+        try await manager.ensureLoaded()
+        let asked = await network.requests.suffix(2)
+        #expect(asked.map { $0.value(forHTTPHeaderField: "If-None-Match") } == ["v1", "v1"])
+        #expect(asked.map { $0.value(forHTTPHeaderField: "If-Modified-Since") } == ["date of v1", "date of v1"])
+        #expect(await manager.getDocInfo().totalSectionCount == 6)
+        #expect(!warnings.contains("cache-meta.json"))
+    }
+
+    // spectra-scenario: docs-source-management / Cache metadata is read on startup
+    @Test(arguments: [true, false])
+    func `Metadata that cannot be read gets a warning, and the documents are downloaded`(isFolder: Bool) async throws {
+        let network = Network(isUp: true)
+        try await docs(network).ensureLoaded()
+        try FileManager.default.removeItem(at: metadata)
+        if isFolder {
+            try FileManager.default.createDirectory(at: metadata, withIntermediateDirectories: true)
+        } else {
+            try "not JSON".write(to: metadata, atomically: true, encoding: .utf8)
+        }
+        let manager = docs(network)
+        try await manager.ensureLoaded()
+        #expect(warnings.contains("Ignoring cache-meta.json"))
+        #expect(await network.requests.suffix(2).allSatisfy { $0.value(forHTTPHeaderField: "If-None-Match") == nil })
+        #expect(await manager.getDocInfo().totalSectionCount == 6)
     }
 
     // spectra-scenario: docs-source-management / No documentation at the start / only the cache
-    // spectra-scenario: docs-source-management / Cache metadata is read on startup
     @Test func `Without network the cache is used, also when its metadata cannot be read`() async throws {
         try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
         try "# Cached\n\n## Window functions\n\ntext\n".write(to: cache.appendingPathComponent("duckdb-docs.md"), atomically: true, encoding: .utf8)
-        try "not JSON".write(to: cache.appendingPathComponent("cache-meta.json"), atomically: true, encoding: .utf8)
+        try "not JSON".write(to: metadata, atomically: true, encoding: .utf8)
         let server = await CheDuckDBMCPServer(docsManager: docs(Network()))
         let answer = try await call(server, "search_docs", ["query": "window"])
         #expect(!answer.failed && answer.text.contains("Window functions"), "\(answer.text)")
+        #expect(warnings.contains("Ignoring cache-meta.json"))
     }
 
-    @Test func `A cache folder that cannot be made does not stop the server`() async throws {
+    // spectra-scenario: docs-source-management / The cache cannot be written
+    @Test func `A cache folder that cannot be made does not keep the documentation away`() async throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try "a file".write(to: cache, atomically: true, encoding: .utf8)
-        let server = await CheDuckDBMCPServer(docsManager: docs(Network()))
+        let server = await CheDuckDBMCPServer(docsManager: docs(Network(isUp: true)))
         #expect(try await call(server, "db_connect").failed == false)
-        #expect(try await call(server, "list_sections").text.contains("has not been downloaded yet"))
+        #expect(try await call(server, "search_docs", ["query": "rows"]).text.contains("SELECT statement"))
+        #expect(warnings.contains("Cannot cache duckdb-docs.md"))
+    }
+
+    // spectra-scenario: docs-source-management / The cache cannot be written / a cached file that cannot be replaced
+    @Test func `A document that could not be cached does not get the metadata of the new one`() async throws {
+        let network = Network(isUp: true)
+        try await docs(network).ensureLoaded()
+        await network.publish("v2")
+        let locked = cache.appendingPathComponent("llms.txt").path
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: locked)
+        let manager = docs(network)
+        try await manager.ensureLoaded()
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: locked)
+        #expect(warnings.contains("Cannot cache llms.txt"))
+        #expect(await manager.getAllSections().filter { $0.content.contains("This is v2 of") }.count == 2)
+        let next = docs(network)
+        try await next.ensureLoaded()
+        #expect(await next.getAllSections().filter { $0.content.contains("This is v2 of") }.count == 2)
     }
 }

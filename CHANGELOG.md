@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The server starts without a network and without a cache (PsychQuant/che-duckdb-mcp#5). Before, it ended at the start, so that the database tools could not be used either. The documentation is now loaded in the background; a documentation tool waits for it, says when it could not be downloaded, and tries again at the next call.
+- `refresh_docs` says when neither document could be downloaded (PsychQuant/che-duckdb-mcp#5), and what was loaded before is still used. Before, it reported success when the cache was used. A document that cannot be written to the cache is used all the same.
 - `db_connect`, `get_function_docs` and `get_sql_syntax` escape the path or name in their JSON answers (PsychQuant/che-duckdb-mcp#6). Before, a quotation mark, a backslash or a control character in it could make the answer invalid or change the text.
 - `db_connect` reports a storage version mismatch only when DuckDB does. Before, every I/O error, such as a missing folder or a locked file, was reported as one.
 
