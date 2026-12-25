@@ -212,6 +212,7 @@ struct ReadStatementTests {
         #expect(try await manager.loggingIsOff())
     }
 
+    // spectra-scenario: read-only-queries / A read that cannot be checked / a short name or a file when every statement is refused
     /// A definition with a name of DuckDB makes every statement be refused, and then every short name.
     @Test func `A view with a name of DuckDB is described by its whole name only`() async throws {
         let db = try await TemporaryDatabase(extraSetup: ["CREATE SEQUENCE s", "CREATE SCHEMA p", "CREATE VIEW p.columns AS SELECT system.main.nextval('s') AS mine"])
