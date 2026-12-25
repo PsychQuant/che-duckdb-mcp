@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change 'idd-6-json-answers'. Update Purpose after archive.
+What the tools of the server answer, apart from the rows of a query.
 
 ## Requirements
 
