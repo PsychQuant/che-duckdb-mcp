@@ -15,6 +15,14 @@ public actor DatabaseManager {
     /// Read-only mode flag
     private var isReadOnly: Bool = false
 
+    /// The tables and views of the user. `information_schema.tables` has the same rows, but it reads `duckdb_views` by a
+    /// name that something of the user can have too.
+    private static let tablesAndViews = """
+        (SELECT schema_name AS table_schema, table_name, CASE WHEN temporary THEN 'LOCAL TEMPORARY' ELSE 'BASE TABLE' END AS table_type
+            FROM system.main.duckdb_tables()
+         UNION ALL SELECT schema_name, view_name, 'VIEW' FROM system.main.duckdb_views() WHERE NOT internal)
+        """
+
     // MARK: - Public Interface
 
     public init() {}
@@ -59,7 +67,8 @@ public actor DatabaseManager {
     /// Connect to a DuckDB database
     /// - Parameters:
     ///   - path: Database file path. nil for in-memory database.
-    ///   - readOnly: Whether to open in read-only mode
+    ///   - readOnly: Whether DuckDB opens the file read-only. A database in memory has no such mode; there the flag
+    ///     only makes `execute` refuse to run.
     public func connect(path: String? = nil, readOnly: Bool = false) async throws {
         // Close existing connection if any
         await disconnect()
@@ -75,6 +84,9 @@ public actor DatabaseManager {
                 let fileURL = URL(fileURLWithPath: path)
                 let store = try Database.Store.file(at: fileURL)
                 let config = Database.Configuration()
+                if readOnly {
+                    try config.setValue("READ_ONLY", forKey: "access_mode")
+                }
                 database = try Database(store: store, configuration: config)
             } else {
                 // In-memory database — skip version check
@@ -86,10 +98,10 @@ public actor DatabaseManager {
             isReadOnly = readOnly
         } catch {
             let errorMsg = Self.extractMessage(from: error)
-            // DuckDB surfaces storage-version mismatches as IO Error with
-            // "storage version" in the reason. Catch both keywords because
-            // DuckDB wording varies between versions.
-            if errorMsg.contains("IO Error") || errorMsg.contains("storage version") {
+            // DuckDB reports a version mismatch as an IO Error, like a missing or locked file. Only its two wordings
+            // for the version are told apart here; any other IO Error keeps its own message.
+            let words = errorMsg.replacingOccurrences(of: path ?? "", with: "", options: .literal)
+            if words.contains("file with version number") || words.contains("storage version") {
                 throw DatabaseError.storageVersionMismatch(
                     details: errorMsg,
                     suggestion: "The database file was created with a newer DuckDB version. Upgrade che-duckdb-mcp or use the DuckDB CLI to export/re-import the data."
@@ -137,39 +149,41 @@ public actor DatabaseManager {
         )
     }
 
-    /// Execute a SELECT query and return results
+    /// Run one statement that only reads and return its rows
     /// - Parameters:
-    ///   - sql: SQL query (must be SELECT)
+    ///   - sql: One statement; `ReadOnlyGuard` decides whether it only reads
     ///   - limit: Maximum number of rows to return
     /// - Returns: Query result set
     public func query(_ sql: String, limit: Int = 1000) async throws -> QueryResultSet {
+        guard limit >= 0 else {
+            throw DatabaseError.invalidParameter("limit must not be negative")
+        }
+        // One row more than asked for shows whether there are more.
+        let maxRows = limit == .max ? nil : limit + 1
+        return try read { try extractResultSet(from: $0.read(sql, maxRows: maxRows), limit: limit) }
+    }
+
+    /// Run `body` with the checks of the tools that only read
+    private func read<Result>(_ body: (ReadOnlyGuard) throws -> Result) throws -> Result {
         guard let conn = connection else {
             throw DatabaseError.notConnected
         }
-
-        // Validate that it's a SELECT query
-        let trimmedSQL = sql.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard trimmedSQL.hasPrefix("select") ||
-              trimmedSQL.hasPrefix("with") ||
-              trimmedSQL.hasPrefix("show") ||
-              trimmedSQL.hasPrefix("describe") ||
-              trimmedSQL.hasPrefix("explain") ||
-              trimmedSQL.hasPrefix("pragma") else {
-            throw DatabaseError.queryNotAllowed("Only SELECT, WITH, SHOW, DESCRIBE, EXPLAIN, and PRAGMA queries are allowed. Use db_execute for DDL/DML.")
-        }
-
-        // Add LIMIT if not present
-        var finalSQL = sql
-        if !trimmedSQL.contains("limit") && limit > 0 {
-            finalSQL = "SELECT * FROM (\(sql)) LIMIT \(limit)"
-        }
-
         do {
-            let result = try conn.query(finalSQL)
-            return extractResultSet(from: result, limit: limit)
+            return try ReadOnlyGuard.run(on: conn, body)
+        } catch let error as DatabaseError {
+            throw error
         } catch {
-            throw DatabaseError.queryFailed(Self.extractMessage(from: error))
+            throw Self.readError(Self.extractMessage(from: error))
         }
+    }
+
+    /// DuckDB has already refused the statement; this only words the refusal for the user of the tools.
+    static func readError(_ message: String) -> DatabaseError {
+        if let refusal = SideEffects.refusal(for: message) { return refusal }
+        if message.contains("read-only mode") {
+            return .queryNotAllowed("The statement changes data. Use db_execute. (DuckDB: \(message))")
+        }
+        return .queryFailed(message)
     }
 
     /// Execute a DDL/DML statement (CREATE, INSERT, UPDATE, DELETE, etc.)
@@ -207,7 +221,7 @@ public actor DatabaseManager {
 
         var sql = """
             SELECT table_schema, table_name, table_type
-            FROM information_schema.tables
+            FROM \(Self.tablesAndViews)
             WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
             """
 
@@ -215,14 +229,16 @@ public actor DatabaseManager {
             sql += " AND table_type = 'BASE TABLE'"
         }
 
-        if let schema = schema {
-            sql += " AND table_schema = '\(schema.replacingOccurrences(of: "'", with: "''"))'"
+        if schema != nil {
+            sql += " AND table_schema = $1"
         }
 
         sql += " ORDER BY table_schema, table_name"
 
         do {
-            let result = try conn.query(sql)
+            let statement = try PreparedStatement(connection: conn, query: sql)
+            if let schema { try statement.bind(schema, at: 1) }
+            let result = try statement.execute()
             var tables: [TableInfo] = []
 
             let schemaCol = result[DBInt(0)].cast(to: String.self)
@@ -248,38 +264,24 @@ public actor DatabaseManager {
     }
 
     /// Describe a table's structure
-    /// - Parameter table: Table name (optionally schema-qualified)
+    /// - Parameter table: Table name (optionally schema-qualified) or a quoted file name. What a query refuses is described
+    ///   only by its whole name, `database.schema.name`.
     /// - Returns: Column information
     public func describeTable(_ table: String) async throws -> [ColumnInfo] {
-        guard let conn = connection else {
-            throw DatabaseError.notConnected
-        }
-
-        let sql = "DESCRIBE \(table)"
-
         do {
-            let result = try conn.query(sql)
-            var columns: [ColumnInfo] = []
-
-            let nameCol = result[DBInt(0)].cast(to: String.self)
-            let typeCol = result[DBInt(1)].cast(to: String.self)
-            let nullCol = result[DBInt(2)].cast(to: String.self)
-
-            for i: DBInt in 0..<result.rowCount {
-                let name = nameCol[i] ?? ""
-                let type = typeCol[i] ?? ""
-                let nullStr = nullCol[i] ?? ""
-
-                columns.append(ColumnInfo(
-                    name: name,
-                    type: type,
-                    nullable: nullStr == "YES"
-                ))
+            return try describe("DESCRIBE \(table)", lineOffset: nil)
+        } catch let refusal as DatabaseError {
+            // DuckDB plans a view to describe it. One that may not be planned can still be looked up.
+            guard case .queryNotAllowed(let reason) = refusal, let name = try QueryParser.tableName(table) else { throw refusal }
+            guard name.isWhole else {
+                throw DatabaseError.queryNotAllowed("""
+                    \(reason) If this is the name of a table or view, db_describe gives its columns for the whole name, \
+                    database.schema.name.
+                    """)
             }
-
-            return columns
-        } catch {
-            throw DatabaseError.queryFailed(Self.extractMessage(from: error))
+            let columns = try read { try $0.columnsInCatalog(of: name) }
+            guard !columns.isEmpty else { throw refusal }
+            return columns.map { ColumnInfo(name: $0[0] ?? "", type: $0[1] ?? "", nullable: $0[2] == "YES") }
         }
     }
 
@@ -287,36 +289,28 @@ public actor DatabaseManager {
     /// - Parameter query: SQL query
     /// - Returns: Column information for the result
     public func describeQuery(_ query: String) async throws -> [ColumnInfo] {
-        guard let conn = connection else {
-            throw DatabaseError.notConnected
-        }
-
-        // Use DESCRIBE on the query
-        let sql = "DESCRIBE (\(query))"
-
         do {
-            let result = try conn.query(sql)
-            var columns: [ColumnInfo] = []
-
-            let nameCol = result[DBInt(0)].cast(to: String.self)
-            let typeCol = result[DBInt(1)].cast(to: String.self)
-            let nullCol = result[DBInt(2)].cast(to: String.self)
-
-            for i: DBInt in 0..<result.rowCount {
-                let name = nameCol[i] ?? ""
-                let type = typeCol[i] ?? ""
-                let nullStr = nullCol[i] ?? ""
-
-                columns.append(ColumnInfo(
-                    name: name,
-                    type: type,
-                    nullable: nullStr == "YES"
-                ))
-            }
-
+            return try describe("DESCRIBE (\n\(StatementText.withoutTerminator(query))\n)", lineOffset: 1)
+        } catch let error as DatabaseError {
+            // A comment after the semicolon does not fit into the parentheses. Without them a name is a table, not a query.
+            guard (try? QueryParser.isOneQuery(query)) == true, let columns = try? describe("DESCRIBE \(query)") else { throw error }
             return columns
-        } catch {
-            throw DatabaseError.queryFailed(Self.extractMessage(from: error))
+        }
+    }
+
+    private func describe(_ sql: String, lineOffset: Int? = 0) throws -> [ColumnInfo] {
+        try read { session in
+            let result = try session.read(sql, lineOffset: lineOffset)
+            // `DESCRIBE TABLES` lists tables and has other columns.
+            guard result.columnCount >= 3, result[0].name == "column_name" else {
+                throw DatabaseError.invalidParameter("Not the name of a table or a query")
+            }
+            let names = result[0].cast(to: String.self)
+            let types = result[1].cast(to: String.self)
+            let nullable = result[2].cast(to: String.self)
+            return (0..<result.rowCount).map { row in
+                ColumnInfo(name: names[row] ?? "", type: types[row] ?? "", nullable: nullable[row] == "YES")
+            }
         }
     }
 
@@ -331,12 +325,12 @@ public actor DatabaseManager {
 
         do {
             // Get DuckDB version
-            let versionResult = try conn.query("SELECT version()")
+            let versionResult = try conn.query("SELECT system.main.version()")
             version = versionResult[DBInt(0)].cast(to: String.self)[DBInt(0)] ?? "unknown"
 
             // Get table count
             let tableCountResult = try conn.query("""
-                SELECT COUNT(*) FROM information_schema.tables
+                SELECT system.main.count_star() FROM \(Self.tablesAndViews)
                 WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
                 """)
             tableCount = tableCountResult[DBInt(0)].cast(to: Int64.self)[DBInt(0)] ?? 0
@@ -384,7 +378,7 @@ public actor DatabaseManager {
             types: types,
             rows: rows,
             rowCount: rows.count,
-            totalRowCount: Int(result.rowCount)
+            hasMoreRows: Int(result.rowCount) > limit
         )
     }
 
@@ -536,7 +530,8 @@ public struct QueryResultSet: Codable, Sendable {
     public let types: [String]
     public let rows: [[String?]]
     public let rowCount: Int
-    public let totalRowCount: Int
+    /// Whether the statement produced more rows than `rows` holds
+    public let hasMoreRows: Bool
 }
 
 /// Database errors

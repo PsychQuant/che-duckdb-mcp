@@ -101,7 +101,7 @@ After install, restart Claude Code / Claude Desktop to load the new MCP server.
 | Tool | Description | Read-Only |
 |------|-------------|-----------|
 | `db_connect` | Connect to database (file or in-memory) | ✗ |
-| `db_query` | Execute SELECT queries | ✓ |
+| `db_query` | Run one statement that only reads | ✓ |
 | `db_execute` | Execute DDL/DML statements | ✗ |
 | `db_list_tables` | List all tables and views | ✓ |
 | `db_describe` | Describe table structure or query result | ✓ |
@@ -173,10 +173,25 @@ id,name
 
 ## Security Considerations
 
-1. **Query Validation**: `db_query` only allows SELECT, WITH, SHOW, DESCRIBE, EXPLAIN, PRAGMA
-2. **Resource Limits**: Default limit of 1000 rows per query
-3. **Read-Only Mode**: Support for opening databases in read-only mode
-4. **Local Access Only**: Only local files supported, no remote connections
+1. **Query tools only read**: `db_query` and `db_describe` run one statement, and only if it reads, whether or not the database was opened read-only. DuckDB's parser says whether the text is one query. It runs in a read-only transaction that is rolled back, unless a transaction opened with `db_execute` has not ended. Temporary macros stand in for the functions with side effects while it runs, so DuckDB itself refuses them, also when a view, a macro or a generated column calls them.
+   - Allowed: `SELECT`, `WITH`, `FROM`, `VALUES`, `SHOW`, `DESCRIBE`, `SUMMARIZE`, `PIVOT` with an `IN` list, `EXPLAIN` of one of these, and the PRAGMAs `collations`, `database_list`, `database_size`, `metadata_info`, `platform`, `show`, `show_databases`, `show_tables`, `show_tables_expanded`, `table_info`, `user_agent` and `version`. Reading CSV, Parquet and other files works.
+   - Refused: several statements in one call, and everything that changes data, settings, attached databases, extensions or files, such as `COPY … TO`, `EXPORT`, `ATTACH`, `SET`, `nextval` or `enable_logging()`, also through a view or a macro. Use `db_execute` for those.
+   - Refused although they may only read:
+     - `query('…')`, `json_serialize_plan('…')` and `json_execute_serialized_sql(…)`, which get a statement as a text;
+     - a `PIVOT` without `IN`, PRAGMAs other than those above, and a text with a NUL character;
+     - `DESCRIBE`, `SHOW`, `SUMMARIZE` or `EXPLAIN` of something refused, and a statement in which something refused is planned but would not run (`db_describe` still gives the columns of a refused view or table when it gets the whole name, `database.schema.name`);
+     - a macro with the name of a function that has a side effect;
+     - views that another client created without SQL.
+   - If a definition in the database names a function with side effects with its schema, such as `system.main.nextval('s')`, or if there is a view without SQL, these are refused too:
+     - every table, view and common table expression (`WITH`) that has the name of that view or table in any schema, or the name of the database it is in, every macro that has the name of that macro, and everything that uses one of these. A common table expression works when you give it another name;
+     - `query_table()`, `pragma_show()`, `pragma_table_info()`, `PRAGMA show`, `PRAGMA table_info`, built-in macros that use them, such as `histogram()`, and everything whose definition names one of these functions with its schema;
+     - every statement, if that view or table has the name of a view of DuckDB, or that macro the name of a function of DuckDB, because DuckDB can use it in any statement.
+   - Tables that `read_csv(…, store_rejects = true)` fills are gone after the call. To keep them, run the statement with `db_execute`.
+   - While a transaction opened with `db_execute` has not ended, `db_query` reads inside it.
+2. **Row limit**: `db_query` returns at most `limit` rows (default 1000), also when the statement has a `LIMIT` of its own. When two columns have the same name, DuckDB can add a suffix to the second (`a`, `a_1`).
+3. **Read-only mode**: with `read_only: true`, DuckDB opens the file read-only and `db_execute` is refused. The file must exist. An in-memory database has no such mode; there, `read_only: true` only makes `db_execute` be refused.
+4. **Local files only**: `db_connect` opens local files, no remote connections
+5. **Not a sandbox**: a query can read every file the server process can read. Functions of extensions you load with `db_execute` are not checked for side effects.
 
 ---
 

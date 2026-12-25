@@ -37,7 +37,7 @@
     { "name": "refresh_docs", "description": "Force re-download the DuckDB documentation" },
     { "name": "get_doc_info", "description": "Get information about the loaded documentation" },
     { "name": "db_connect", "description": "Connect to a DuckDB database file or in-memory database" },
-    { "name": "db_query", "description": "Execute SELECT queries on the connected database" },
+    { "name": "db_query", "description": "Run one statement that only reads on the connected database" },
     { "name": "db_execute", "description": "Execute DDL/DML statements (CREATE, INSERT, UPDATE, DELETE)" },
     { "name": "db_list_tables", "description": "List all tables and views in the database" },
     { "name": "db_describe", "description": "Describe table structure or query result schema" },

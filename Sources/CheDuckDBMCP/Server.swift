@@ -202,7 +202,7 @@ public class CheDuckDBMCPServer {
                         ]),
                         "read_only": .object([
                             "type": .string("boolean"),
-                            "description": .string("Open database in read-only mode. Default: false")
+                            "description": .string("Open the file in DuckDB's read-only mode; the file must exist, and db_execute is refused. For an in-memory database it only makes db_execute be refused. Default: false")
                         ])
                     ])
                 ]),
@@ -212,13 +212,13 @@ public class CheDuckDBMCPServer {
             // 10. db_query
             Tool(
                 name: "db_query",
-                description: "Execute a SELECT query and return results. Only read operations are allowed.",
+                description: "Run one statement that only reads and return its rows: SELECT, WITH, FROM, VALUES, SHOW, DESCRIBE, SUMMARIZE, PIVOT with an IN list, EXPLAIN of one of these, or a PRAGMA that only reports. CSV, Parquet and other files can be read. Several statements, and statements that change data, settings or files (also COPY TO), are refused with or without read_only on db_connect; use db_execute for those.",
                 inputSchema: .object([
                     "type": .string("object"),
                     "properties": .object([
                         "sql": .object([
                             "type": .string("string"),
-                            "description": .string("SQL SELECT query to execute")
+                            "description": .string("One SQL statement that only reads")
                         ]),
                         "format": .object([
                             "type": .string("string"),
@@ -227,7 +227,7 @@ public class CheDuckDBMCPServer {
                         ]),
                         "limit": .object([
                             "type": .string("integer"),
-                            "description": .string("Maximum number of rows to return. Default: 1000")
+                            "description": .string("Maximum number of rows to return, also when the statement has a LIMIT of its own. Default: 1000")
                         ])
                     ]),
                     "required": .array([.string("sql")])
@@ -238,7 +238,7 @@ public class CheDuckDBMCPServer {
             // 11. db_execute
             Tool(
                 name: "db_execute",
-                description: "Execute a DDL/DML statement (CREATE, INSERT, UPDATE, DELETE, etc.). Use db_query for SELECT.",
+                description: "Execute a DDL/DML statement (CREATE, INSERT, UPDATE, DELETE, etc.). Refused on a connection opened with read_only. Use db_query for SELECT.",
                 inputSchema: .object([
                     "type": .string("object"),
                     "properties": .object([
@@ -275,17 +275,17 @@ public class CheDuckDBMCPServer {
             // 13. db_describe
             Tool(
                 name: "db_describe",
-                description: "Describe the structure of a table or query result.",
+                description: "Describe the columns of a table, a file or the result of a query. Changes nothing; a query must be one SELECT, WITH, FROM, VALUES or similar statement that db_query accepts (not EXPLAIN or PRAGMA).",
                 inputSchema: .object([
                     "type": .string("object"),
                     "properties": .object([
                         "table": .object([
                             "type": .string("string"),
-                            "description": .string("Table name to describe")
+                            "description": .string("Name of a table or view to describe, or a file name in single quotes. One that db_query refuses needs its whole name, database.schema.name")
                         ]),
                         "query": .object([
                             "type": .string("string"),
-                            "description": .string("SQL query to describe its result structure")
+                            "description": .string("SQL query to describe its result structure; it does not run")
                         ])
                     ])
                 ]),
