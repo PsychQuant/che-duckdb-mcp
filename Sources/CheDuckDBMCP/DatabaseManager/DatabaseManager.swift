@@ -181,7 +181,7 @@ public actor DatabaseManager {
     static func readError(_ message: String) -> DatabaseError {
         if let refusal = SideEffects.refusal(for: message) { return refusal }
         if message.contains("read-only mode") {
-            return .queryNotAllowed("The statement changes data. Use db_execute. (DuckDB: \(message))")
+            return .queryNotAllowed("The statement changes data. (DuckDB: \(message))")
         }
         return .queryFailed(message)
     }
@@ -272,15 +272,18 @@ public actor DatabaseManager {
             return try describe("DESCRIBE \(table)", lineOffset: nil)
         } catch let refusal as DatabaseError {
             // DuckDB plans a view to describe it. One that may not be planned can still be looked up.
-            guard case .queryNotAllowed(let reason) = refusal, let name = try QueryParser.tableName(table) else { throw refusal }
+            // Then the advice is for a name and not for a query.
+            guard case .queryNotAllowed(let reason, _) = refusal, let name = try QueryParser.tableName(table) else { throw refusal }
             guard name.isWhole else {
-                throw DatabaseError.queryNotAllowed("""
-                    \(reason) If this is the name of a table or view, db_describe gives its columns for the whole name, \
+                throw DatabaseError.queryNotAllowed(reason, advice: """
+                    If \(table) is the name of a table or view, db_describe gives its columns for the whole name, \
                     database.schema.name.
                     """)
             }
             let columns = try read { try $0.columnsInCatalog(of: name) }
-            guard !columns.isEmpty else { throw refusal }
+            guard !columns.isEmpty else {
+                throw DatabaseError.queryNotAllowed(reason, advice: "There is no table or view \(table).")
+            }
             return columns.map { ColumnInfo(name: $0[0] ?? "", type: $0[1] ?? "", nullable: $0[2] == "YES") }
         }
     }
@@ -540,7 +543,7 @@ public enum DatabaseError: Error, LocalizedError {
     case connectionFailed(String)
     case queryFailed(String)
     case executionFailed(String)
-    case queryNotAllowed(String)
+    case queryNotAllowed(_ reason: String, advice: String = "Use db_execute.")
     case readOnlyViolation
     case invalidParameter(String)
     case storageVersionMismatch(details: String, suggestion: String)
@@ -555,8 +558,8 @@ public enum DatabaseError: Error, LocalizedError {
             return "Query failed: \(msg)"
         case .executionFailed(let msg):
             return "Execution failed: \(msg)"
-        case .queryNotAllowed(let msg):
-            return "Query not allowed: \(msg)"
+        case .queryNotAllowed(let reason, let advice):
+            return "Query not allowed: \(reason) \(advice)"
         case .readOnlyViolation:
             return "Cannot execute write operations in read-only mode"
         case .invalidParameter(let msg):

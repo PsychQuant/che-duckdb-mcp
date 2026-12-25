@@ -80,18 +80,20 @@ struct SideEffects {
     static func refusal(for message: String) -> DatabaseError? {
         guard message.contains("(\(argument), "), let start = message.range(of: "Macro ", options: .literal) else { return nil }
         let name = message[start.upperBound...].prefix { $0 != "(" }
-        return .queryNotAllowed("The statement leads to \(name)(), by itself or through a view, a macro or a generated column. "
-            + reason(for: String(name)))
+        let (reason, advice) = refusal(of: String(name))
+        return .queryNotAllowed("The statement leads to \(name)(), by itself or through a view, a macro or a generated column. \(reason)", advice: advice)
     }
 
-    private static func reason(for function: String) -> String {
+    /// Why a function is refused, and what to do instead in a query.
+    private static func refusal(of function: String) -> (reason: String, advice: String) {
         if functionsOfStatements.contains(function) {
-            return "\(function)() gets its statement as a text, so it cannot be checked. Write the statement itself, or use db_execute."
+            return ("\(function)() gets its statement as a text, so it cannot be checked.", "Write the statement itself, or use db_execute.")
         }
         if functionsOfTableNames.contains(function) {
-            return "\(function)() gets the name of its table as a text, and this database has something that cannot be checked. Name the table in FROM, or use db_execute."
+            return ("\(function)() gets the name of its table as a text, and this database has something that cannot be checked.",
+                "Name the table in FROM, or use db_execute.")
         }
-        return "\(function)() changes data, the session, the engine or its files. Use db_execute."
+        return ("\(function)() changes data, the session, the engine or its files.", "Use db_execute.")
     }
 
     // MARK: - What passes by the macros
@@ -129,17 +131,18 @@ struct SideEffects {
         // written with escapes.
         guard !bypasses.isEmpty || names.union(["u&"]).contains(where: { text.contains($0) }) else { return }
         guard let parsed = try QueryParser.names(in: [query])[0] else {
-            throw DatabaseError.queryNotAllowed("DuckDB's parser could not take the query apart. Use db_execute.")
+            throw DatabaseError.queryNotAllowed("DuckDB's parser could not take the query apart.")
         }
         if let function = parsed.functionsWithSchema.first(where: names.contains) {
-            throw DatabaseError.queryNotAllowed(Self.reason(for: function))
+            let (reason, advice) = Self.refusal(of: function)
+            throw DatabaseError.queryNotAllowed(reason, advice: advice)
         }
         guard !bypasses.isEmpty else { return }
         if let reason = bypasses.reason(for: parsed) {
             // Only for the message. A common table expression is not told apart from a table or view with its name.
             let table = parsed.tables.first { bypasses.tablesAndViews[$0] ?? bypasses.databases[$0] != nil }
-            let advice = table.map { "If \($0) is a common table expression in the statement, give it another name. Otherwise use" } ?? "Use"
-            throw DatabaseError.queryNotAllowed("\(reason) \(advice) db_execute.")
+            let advice = table.map { "If \($0) is a common table expression in the statement, give it another name. Otherwise use db_execute." }
+            throw DatabaseError.queryNotAllowed(reason, advice: advice ?? "Use db_execute.")
         }
         let ownNames = try connection.textRows("""
             SELECT 'function', function_name FROM system.main.duckdb_functions() WHERE database_name = 'system'
@@ -151,7 +154,7 @@ struct SideEffects {
             guard let reason = row[0] == "view" ? bypasses.tablesAndViews[name] : bypasses.macros[name] else { continue }
             throw DatabaseError.queryNotAllowed("""
                 DuckDB has a \(row[0] ?? "") of its own with the name \(name) and can use it in any statement, and it would \
-                take the one in this database. \(reason) Use db_execute.
+                take the one in this database. \(reason)
                 """)
         }
     }
