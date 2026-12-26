@@ -235,6 +235,7 @@ final class DocsLoadingTests {
         #expect(try String(contentsOf: cache.appendingPathComponent("llms.txt"), encoding: .utf8) == "no heading")
     }
 
+    // spectra-scenario: docs-source-management / Cache is still valid (304 Not Modified)
     // spectra-scenario: docs-source-management / Cache metadata is read on startup
     @Test func `The next start asks only whether the documents changed`() async throws {
         let network = Network(isUp: true)
