@@ -209,7 +209,7 @@ id,name
 
 ## 技術細節
 
-- **目前版本**：v2.3.0
+- **目前版本**：v2.5.0
 - **框架**：[MCP Swift SDK](https://github.com/modelcontextprotocol/swift-sdk) v0.12.0
 - **DuckDB 綁定**：[duckdb-swift](https://github.com/duckdb/duckdb-swift) pinned revision `4d9fb7c`（DuckDB v1.6.0-dev3343 — 可讀取 R duckdb v1.5.2 寫入的資料庫）
 - **傳輸方式**：stdio
