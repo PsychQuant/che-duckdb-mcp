@@ -50,6 +50,8 @@ chmod 755 "$UNIVERSAL_BINARY"
 # Both before the real signature: the first one changes the file, and what fails the second one must not be signed.
 "$SCRIPT_DIR/build-paths.sh" remove "$UNIVERSAL_BINARY"
 "$SCRIPT_DIR/build-paths.sh" check "$UNIVERSAL_BINARY"
+# The text search above also finds the number in a longer one; what the program says is exact, but only for this Mac's part.
+[[ "$("$UNIVERSAL_BINARY" --version)" == "CheDuckDBMCP $VERSION" ]] || fail "the binary does not say that it is version $VERSION"
 
 if [[ -n "${DEVELOPER_ID:-}" ]]; then
     echo "[3/4] Signing and notarizing..."

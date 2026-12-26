@@ -14,13 +14,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 What can stop working:
 
 - With `read_only: true` the database file must already exist.
-- Statements such as `ATTACH` and `SET` no longer run in `db_query`. Use `db_execute`.
+- `db_query` runs one statement in a call, and only one that reads. Others, such as `ATTACH`, `SET` and `COPY … TO`, need `db_execute`, which works only on a connection that was not opened with `read_only: true`.
 - Every query takes about 20 to 50 milliseconds longer, for the check.
 
 Known problems:
 
-- There is no memory limit: a query with large intermediate results can use all the memory of the computer (PsychQuant/che-duckdb-mcp#7). `SET memory_limit` through `db_execute` helps with some queries, not with all.
-- The values of some column types are missing from the results of `db_query`, such as `HUGEINT` (the result of `sum()` on integers), lists, structs and `TIMESTAMPTZ`; a `VARIANT` column, and `inf` or `nan` in JSON output, end the server (PsychQuant/che-duckdb-mcp#4, PsychQuant/che-duckdb-mcp#11). Until that is fixed, cast such a column to `VARCHAR`; for `inf` and `nan` use `format: "csv"`.
+- There is no memory limit: a query with large intermediate results can use all the memory of the computer (PsychQuant/che-duckdb-mcp#7). `SET memory_limit` through `db_execute` helps with some queries, not with all, and not on a connection opened with `read_only: true`.
+- The values of some column types are missing from the results of `db_query`, such as `HUGEINT` (the result of `sum()` on integers), lists, structs and `TIMESTAMPTZ`. Dates and times are written as descriptions, such as `Date(days: 20455)`. A `VARIANT` column ends the server (PsychQuant/che-duckdb-mcp#4).
+- The JSON output, which is the default, changes text that looks like a number or like `true` or `false`: `'00123'` becomes 123, and a very large number is rounded. It leaves out a column that is `NULL`, and `inf` or `nan` ends the server (PsychQuant/che-duckdb-mcp#11).
+- Until these two are fixed, cast such columns to `VARCHAR` and use `format: "csv"` when the values must be exact.
+- A table whose definition has a very deep expression, of about 600 levels or more, can end the server (PsychQuant/che-duckdb-mcp#16).
 
 There is no release 2.3.1 or 2.4.0 of the server; the plugin had these numbers.
 
