@@ -63,7 +63,7 @@ public enum AppVersion {
 
         REQUIREMENTS:
             - macOS 13.0+
-            - Internet connection (for documentation download)
+            - Internet connection for the documentation, until it has been downloaded once
 
         For more information: https://github.com/kiki830621/che-duckdb-mcp
         """

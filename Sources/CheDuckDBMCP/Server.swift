@@ -6,22 +6,13 @@ public class CheDuckDBMCPServer {
     private let server: Server
     private let transport: StdioTransport
     private let docsManager: DocsManager
-    private var searchEngine = SearchEngine()
     private let databaseManager = DatabaseManager()
     private let resultFormatter = ResultFormatter()
 
     /// All available tools
     private let tools: [Tool]
 
-    public convenience init() async throws {
-        // Initialize documentation and build search index
-        let docsManager = DocsManager()
-        try await docsManager.initialize()
-        await self.init(docsManager: docsManager)
-    }
-
-    /// Uses the documentation as it is, so that tests can call the tools without a network.
-    init(docsManager: DocsManager) async {
+    public init(docsManager: DocsManager = DocsManager()) async {
         self.docsManager = docsManager
 
         // Define all tools
@@ -36,7 +27,9 @@ public class CheDuckDBMCPServer {
 
         transport = StdioTransport()
 
-        searchEngine.buildIndex(sections: await docsManager.getAllSections())
+        // Nothing waits for the documentation here: the database tools do not need it. A documentation tool waits for it,
+        // and tries again after a failure.
+        Task { try? await docsManager.ensureLoaded() }
 
         // Register handlers
         await registerHandlers()
@@ -397,7 +390,8 @@ public class CheDuckDBMCPServer {
             limit = l
         }
 
-        let results = searchEngine.searchWithTFIDF(query: query, mode: mode, limit: limit)
+        try await docsManager.ensureLoaded()
+        let results = await docsManager.searchEngine.searchWithTFIDF(query: query, mode: mode, limit: limit)
         return formatSearchResultsAsJSON(results)
     }
 
@@ -414,6 +408,7 @@ public class CheDuckDBMCPServer {
             parent = p
         }
 
+        try await docsManager.ensureLoaded()
         let sections = await docsManager.getSections(level: level, parentId: parent)
 
         let summaries = sections.map { section -> [String: Any] in
@@ -446,6 +441,7 @@ public class CheDuckDBMCPServer {
             includeChildren = i
         }
 
+        try await docsManager.ensureLoaded()
         guard let section = await docsManager.getSection(id: id, title: title, includeChildren: includeChildren) else {
             throw DocsError.sectionNotFound
         }
@@ -459,8 +455,9 @@ public class CheDuckDBMCPServer {
             throw DocsError.invalidContent
         }
 
+        try await docsManager.ensureLoaded()
         let sections = await docsManager.getAllSections()
-        guard let functionDoc = searchEngine.findFunction(name: functionName, in: sections) else {
+        guard let functionDoc = await docsManager.searchEngine.findFunction(name: functionName, in: sections) else {
             return try ToolResponse.functionNotFound(functionName)
         }
 
@@ -468,8 +465,9 @@ public class CheDuckDBMCPServer {
     }
 
     private func handleListFunctions() async throws -> String {
+        try await docsManager.ensureLoaded()
         let sections = await docsManager.getAllSections()
-        let functions = searchEngine.listFunctions(in: sections)
+        let functions = await docsManager.searchEngine.listFunctions(in: sections)
 
         return try ToolResponse.json(["count": .int(functions.count), "functions": .array(functions.map(Value.string))])
     }
@@ -480,8 +478,9 @@ public class CheDuckDBMCPServer {
             throw DocsError.invalidContent
         }
 
+        try await docsManager.ensureLoaded()
         let sections = await docsManager.getAllSections()
-        guard let syntaxDoc = searchEngine.findSQLSyntax(statement: statement, in: sections) else {
+        guard let syntaxDoc = await docsManager.searchEngine.findSQLSyntax(statement: statement, in: sections) else {
             return try ToolResponse.syntaxNotFound(statement)
         }
 
@@ -490,10 +489,6 @@ public class CheDuckDBMCPServer {
 
     private func handleRefreshDocs() async throws -> String {
         try await docsManager.refresh()
-
-        // Rebuild search index
-        let allSections = await docsManager.getAllSections()
-        searchEngine.buildIndex(sections: allSections)
 
         let info = await docsManager.getDocInfo()
 
@@ -506,6 +501,8 @@ public class CheDuckDBMCPServer {
     }
 
     private func handleGetDocInfo() async throws -> String {
+        // Without the documentation the answer says that it is not loaded.
+        try? await docsManager.ensureLoaded()
         let info = await docsManager.getDocInfo()
         return formatDocInfoAsJSON(info)
     }

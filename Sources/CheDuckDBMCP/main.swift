@@ -12,5 +12,5 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
 }
 
 // Entry point
-let server = try await CheDuckDBMCPServer()
+let server = await CheDuckDBMCPServer()
 try await server.run()

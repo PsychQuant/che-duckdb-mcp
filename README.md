@@ -233,7 +233,7 @@ id,name
 | Problem | Solution |
 |---------|----------|
 | Server disconnected | Rebuild with `swift build -c release` |
-| Documentation load failed | Check network connection, or use `refresh_docs` |
+| "The DuckDB documentation has not been downloaded yet" | Check the network connection. The next call of a documentation tool tries again; the database tools work without it |
 | Database connection failed | Verify file path and read permissions |
 
 ---

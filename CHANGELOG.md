@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The server starts without a network and without a cache (PsychQuant/che-duckdb-mcp#5). Before, it ended at the start, so that the database tools could not be used either. The documentation is now loaded in the background; a documentation tool waits for it, says when it could not be downloaded, and tries again at the next call.
+- `refresh_docs` says when neither document could be downloaded (PsychQuant/che-duckdb-mcp#5), and what was loaded before is still used. Before, it reported success when the cache was used. A document that cannot be written to the cache is used all the same.
+
 ## [2.5.0] - 2026-12-26
 
 **Please update.** In 2.3.0 and before, a connection opened with `read_only: true` could still lose tables: `db_query` ran a second statement such as `DROP TABLE` after the query.

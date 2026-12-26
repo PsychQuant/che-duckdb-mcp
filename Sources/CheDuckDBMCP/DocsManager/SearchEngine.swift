@@ -2,7 +2,7 @@ import Foundation
 
 /// TF-IDF search engine for DuckDB documentation
 /// Provides inverted index search, fuzzy function lookup, and SQL syntax search
-public struct SearchEngine {
+public struct SearchEngine: Sendable {
 
     /// Inverted index: term → [(sectionIndex, termFrequency)]
     private var invertedIndex: [String: [(index: Int, tf: Double)]] = [:]

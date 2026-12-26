@@ -1,5 +1,6 @@
 import Foundation
 import DuckDB
+import Testing
 @testable import CheDuckDBMCP
 
 /// A temporary folder with a small DuckDB file and a CSV in it, all generated here. Removed when the test ends.
@@ -57,4 +58,15 @@ extension DatabaseManager {
     }
 
     func rowsInT() async throws -> String? { try await scalar("SELECT count(*) FROM t") }
+}
+
+extension DocsManager {
+    /// Documentation with one heading and no functions, which uses neither the network nor the cache of the user. The two small
+    /// files stay in the temporary folder of the system.
+    static func withoutNetwork() -> DocsManager {
+        DocsManager(cacheDir: FileManager.default.temporaryDirectory.appendingPathComponent("che-duckdb-mcp-tests-docs")) { request in
+            let url = try #require(request.url)
+            return (Data("# DuckDB\n".utf8), try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
+        }
+    }
 }
