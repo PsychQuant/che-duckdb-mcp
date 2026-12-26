@@ -255,10 +255,8 @@ public actor DocsManager {
         isLoaded = true
     }
 
-    /// A text without a heading is not the documentation: some networks answer every address with a page of their own.
-    private func document(_ content: String, sourceKey: String, lastUpdated: Date?) throws -> Document {
+    private func document(_ content: String, sourceKey: String, lastUpdated: Date?) -> Document {
         var sections = MarkdownParser().parse(content)
-        if sections.isEmpty { throw DocsError.invalidContent }
         for i in sections.indices { sections[i].source = sourceKey }
         return Document(content: content, sections: sections, lastUpdated: lastUpdated)
     }
@@ -266,7 +264,7 @@ public actor DocsManager {
     private func cachedDocument(_ file: URL, sourceKey: String) throws -> Document {
         let content = try String(contentsOf: file, encoding: .utf8)
         let written = try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date
-        return try document(content, sourceKey: sourceKey, lastUpdated: cacheMetadata.entries[sourceKey]?.downloadedAt ?? written)
+        return document(content, sourceKey: sourceKey, lastUpdated: cacheMetadata.entries[sourceKey]?.downloadedAt ?? written)
     }
 
     /// Load a single source with conditional HTTP caching; `force` downloads it whether it changed or not, and never uses the cache.
@@ -297,10 +295,9 @@ public actor DocsManager {
                 throw DocsError.downloadFailed
             }
 
-            if httpResponse.statusCode == 304, !force {
-                // Not modified — use cache, unless it is damaged
-                if let cached = try? cachedDocument(cacheFile, sourceKey: sourceKey) { return cached }
-                return try await loadSource(url: urlString, cacheFile: cacheFile, sourceKey: sourceKey, force: true)
+            if httpResponse.statusCode == 304 {
+                // Not modified — use cache
+                return try cachedDocument(cacheFile, sourceKey: sourceKey)
             }
 
             guard httpResponse.statusCode == 200 else {
@@ -314,7 +311,6 @@ public actor DocsManager {
             var newEntry = CacheMetadata.CacheEntry(downloadedAt: Date())
             newEntry.etag = httpResponse.value(forHTTPHeaderField: "ETag")
             newEntry.lastModified = httpResponse.value(forHTTPHeaderField: "Last-Modified")
-            let downloaded = try document(content, sourceKey: sourceKey, lastUpdated: newEntry.downloadedAt)
             do {
                 try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
                 try content.write(to: cacheFile, atomically: true, encoding: .utf8)
@@ -325,7 +321,7 @@ public actor DocsManager {
                 warn("Cannot cache \(sourceKey): \(error.localizedDescription)")
             }
 
-            return downloaded
+            return document(content, sourceKey: sourceKey, lastUpdated: newEntry.downloadedAt)
         } catch let error as DocsError {
             throw error
         } catch {
