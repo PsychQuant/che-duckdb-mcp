@@ -12,7 +12,7 @@ The system SHALL download and parse two documentation sources when it starts:
 1. `https://duckdb.org/llms.txt` (lightweight LLM reference, ~3KB)
 2. `https://blobs.duckdb.org/docs/duckdb-docs.md` (full documentation, ~5MB)
 
-Each source SHALL be stored in a separate cache file and parsed independently. A text without a heading is not the documentation: the download has failed then, and the text SHALL NOT be cached.
+Each source SHALL be stored in a separate cache file and parsed independently.
 
 The server SHALL answer requests while this runs, and also when it fails: the database tools do not need the documentation. A documentation tool SHALL wait for it. When neither source could be had, the next call of a documentation tool, including `refresh_docs`, SHALL try again, and when that fails too the tool SHALL return an error that says that the documentation has not been downloaded. `get_doc_info` SHALL then return `isLoaded` as false instead of an error.
 
@@ -84,6 +84,12 @@ A document that was downloaded and cannot be written to the cache SHALL be used 
 - **WHEN** both documents change and `refresh_docs` is called, and then the network goes away and it is called again
 - **THEN** the first call gets the new documents; the second returns the error, and `get_doc_info` and the sections stay the same
 
+##### Example: only one of the two
+
+- **GIVEN** a server with loaded documentation
+- **WHEN** `llms.txt` changes to a text without a heading, `duckdb-docs.md` cannot be had, and `refresh_docs` is called
+- **THEN** it returns no error, the new `llms.txt` is used and cached, and the sections of `duckdb-docs.md` stay
+
 #### Scenario: The cache cannot be written
 
 - **WHEN** a document is downloaded and the cache folder cannot be made, or the cached file cannot be replaced
@@ -96,11 +102,6 @@ A document that was downloaded and cannot be written to the cache SHALL be used 
 - **WHEN** both documents change and the server starts, and then the file is unlocked and the server starts again
 - **THEN** both starts have both new documents
 
-#### Scenario: An answer that is not the documentation
-
-- **WHEN** the network answers a download with a text that has no heading, such as a login page
-- **THEN** the download SHALL count as failed, and the text SHALL NOT be cached
-
 ---
 ### Requirement: Conditional HTTP caching with ETag and Last-Modified
 
@@ -111,7 +112,6 @@ The system SHALL store the `ETag` and `Last-Modified` response headers from each
 - **WHEN** cache validation is triggered and the server responds with HTTP 304
 - **THEN** the system SHALL use the existing cached file without re-downloading
 - **AND** the cache metadata (ETag, Last-Modified) SHALL remain unchanged
-- **AND** when the cached file cannot be read or has no heading, the system SHALL download it again
 
 #### Scenario: Cache is stale (200 OK with new content)
 
