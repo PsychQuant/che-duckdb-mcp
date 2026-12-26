@@ -243,7 +243,8 @@ public actor DocsManager {
             if !force, let cached = try? cachedDocument(docsCacheFile, sourceKey: Self.docsSourceName) {
                 warn("Using the cached duckdb-docs.md")
                 newDocs = cached
-            } else if newLlms == nil {
+            } else if isLoaded ? newLlms == nil : newLlms?.sections.isEmpty ?? true {
+                // The first loading needs something that can be searched. Otherwise the next call would not try again.
                 throw error
             }
         }

@@ -232,6 +232,8 @@ final class DocsLoadingTests {
         let answer = try await call(server, "refresh_docs")
         #expect(!answer.failed, "\(answer.text)")
         #expect(await versions(manager) == ["duckdb-docs.md v1"])
+        let llms = try #require(await manager.getDocInfo().sources.first)
+        #expect(llms.source.hasSuffix("llms.txt") && llms.contentSize == 10 && llms.sectionCount == 0, "\(llms)")
         #expect(try String(contentsOf: cache.appendingPathComponent("llms.txt"), encoding: .utf8) == "no heading")
     }
 
@@ -240,8 +242,10 @@ final class DocsLoadingTests {
     @Test func `The next start asks only whether the documents changed`() async throws {
         let network = Network(isUp: true)
         try await docs(network).ensureLoaded()
+        let before = try Data(contentsOf: metadata)
         let manager = docs(network)
         try await manager.ensureLoaded()
+        #expect(try Data(contentsOf: metadata) == before)
         let asked = await network.requests.suffix(2)
         #expect(asked.map { $0.value(forHTTPHeaderField: "If-None-Match") } == ["v1", "v1"])
         #expect(asked.map { $0.value(forHTTPHeaderField: "If-Modified-Since") } == ["date of v1", "date of v1"])
@@ -276,6 +280,19 @@ final class DocsLoadingTests {
         let answer = try await call(server, "search_docs", ["query": "window"])
         #expect(!answer.failed && answer.text.contains("Window functions"), "\(answer.text)")
         #expect(warnings.contains("Ignoring cache-meta.json"))
+    }
+
+    // spectra-scenario: docs-source-management / No documentation at the start / a cached text without a heading
+    @Test(arguments: ["search_docs", "refresh_docs"])
+    func `A cached llms txt without a heading does not end the attempts to load`(tool: String) async throws {
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        try "".write(to: cache.appendingPathComponent("llms.txt"), atomically: true, encoding: .utf8)
+        let network = Network()
+        let server = await CheDuckDBMCPServer(docsManager: docs(network))
+        let answer = try await call(server, tool, ["query": "rows"])
+        #expect(answer.failed && answer.text.contains("has not been downloaded yet"), "\(answer.text)")
+        await network.setUp()
+        #expect(try await call(server, "search_docs", ["query": "rows"]).text.contains("SELECT statement"))
     }
 
     // spectra-scenario: docs-source-management / The cache cannot be written
