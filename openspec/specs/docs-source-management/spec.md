@@ -14,7 +14,7 @@ The system SHALL download and parse two documentation sources when it starts:
 
 Each source SHALL be stored in a separate cache file and parsed independently.
 
-The server SHALL answer requests while this runs, and also when it fails: the database tools do not need the documentation. A documentation tool SHALL wait for it. When neither source could be had, the next call of a documentation tool, including `refresh_docs`, SHALL try again, and when that fails too the tool SHALL return an error that says that the documentation has not been downloaded. `get_doc_info` SHALL then return `isLoaded` as false instead of an error.
+The server SHALL answer requests while this runs, and also when it fails: the database tools do not need the documentation. A documentation tool SHALL wait for it. When neither source could be had, the next call of a documentation tool, including `refresh_docs`, SHALL try again, and when that fails too the tool SHALL return an error that says that the documentation has not been downloaded. `get_doc_info` SHALL then return `isLoaded` as false instead of an error. As long as nothing is loaded, an `llms.txt` without a heading alone SHALL NOT count, because there is nothing to search in it.
 
 There SHALL be only one loading at a time, and it SHALL change what the tools use only when it has ended, in one step. `refresh_docs` SHALL wait for a loading that runs, and SHALL then download both documents again whether they changed or not, without using the cache. A document that cannot be had SHALL stay as it was loaded before. When that is so for both, `refresh_docs` SHALL return an error that says that the download failed and that what was loaded before is still used.
 
@@ -66,6 +66,12 @@ A document that was downloaded and cannot be written to the cache SHALL be used 
 - **GIVEN** no network, a cached `duckdb-docs.md` and a `cache-meta.json` that is not JSON
 - **WHEN** `search_docs` is called
 - **THEN** it searches the cached document
+
+##### Example: a cached text without a heading
+
+- **GIVEN** no network, and a cache that has only an empty `llms.txt`
+- **WHEN** a documentation tool is called, and again when the network is there
+- **THEN** the first call returns the error, and the second one finds the documentation
 
 #### Scenario: Documentation is downloaded again
 
