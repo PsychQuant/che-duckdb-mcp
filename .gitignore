@@ -9,6 +9,7 @@ Package.resolved
 
 # MCPB package
 mcpb/*.mcpb
+mcpb/server/
 .spectra/
 openspec/.vector-search.db*
 references/
