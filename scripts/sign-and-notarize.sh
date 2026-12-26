@@ -27,6 +27,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 ENTITLEMENTS="${ENTITLEMENTS:-$PROJECT_DIR/Sources/CheDuckDBMCP/Entitlements.plist}"
 
+# Pre-flight: no path of the build machine. Here too although build-mcpb.sh has done it, because this script can be run by
+# itself.
+"$SCRIPT_DIR/build-paths.sh" check "$BINARY"
+
 # Pre-flight: xcrun must exist. Without Xcode Command Line Tools, every
 # downstream `xcrun ...` would fail with a confusing "unable to find utility"
 # error mid-flow. Surface this up-front with a fix-it message.

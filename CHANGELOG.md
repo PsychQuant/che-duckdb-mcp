@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-26
+
+**Please update.** In 2.3.0 and before, a connection opened with `read_only: true` could still lose tables: `db_query` ran a second statement such as `DROP TABLE` after the query.
+
+What can stop working:
+
+- With `read_only: true` the database file must already exist.
+- `db_query` runs one statement in a call, and only one that reads. Others, such as `ATTACH`, `SET` and `COPY … TO`, need `db_execute`, which works only on a connection that was not opened with `read_only: true`.
+- Every query takes about 20 to 50 milliseconds longer, for the check.
+
+Known problems:
+
+- There is no memory limit: a query with large intermediate results can use all the memory of the computer (PsychQuant/che-duckdb-mcp#7). `SET memory_limit` through `db_execute` helps with some queries, not with all, and not on a connection opened with `read_only: true`.
+- The values of some column types are missing from the results of `db_query`, such as `HUGEINT` (the result of `sum()` on integers), lists, structs and `TIMESTAMPTZ`. Dates and times are written as descriptions, such as `Date(days: 20455)`. A `VARIANT` column ends the server (PsychQuant/che-duckdb-mcp#4).
+- The JSON output, which is the default, changes text that looks like a number or like `true` or `false`: `'00123'` becomes 123, and a very large number is rounded. It leaves out a column that is `NULL`, and `inf` or `nan` ends the server (PsychQuant/che-duckdb-mcp#11).
+- Until these two are fixed, cast such columns to `VARCHAR` and use `format: "csv"` when the values must be exact.
+- A table whose definition has a very deep expression, of about 600 levels or more, can end the server (PsychQuant/che-duckdb-mcp#16).
+
+There is no release 2.3.1 or 2.4.0 of the server; the plugin had these numbers.
+
 ### Security
 
 - **`db_query` and `db_describe` only read** (PsychQuant/che-duckdb-mcp#3). Both could drop tables and write files, for example with `SELECT 1 LIMIT 1; DROP TABLE a`. They now run one statement, and only if DuckDB's parser finds that it is a query. It runs in a read-only transaction that is rolled back, unless a transaction opened with `db_execute` has not ended, and functions with side effects are refused while it runs, also when a view, a macro or a generated column calls them. This does not depend on `read_only`.
@@ -28,7 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A deep statement, such as a sum of 600 terms or a chain of 200 common table expressions, no longer ends the server (PsychQuant/che-duckdb-mcp#8). It runs up to DuckDB's limit, `max_expression_depth` (1000 levels as DuckDB counts them), and over that it is an error. This is not so for the definition of a table (PsychQuant/che-duckdb-mcp#16): a generated column with 600 levels ended the server at an insert, and a generated column, `DEFAULT` or `CHECK` with 950 levels at a query or a list.
 - `db_connect`, `get_function_docs` and `get_sql_syntax` escape the path or name in their JSON answers (PsychQuant/che-duckdb-mcp#6). Before, a quotation mark, a backslash or a control character in it could make the answer invalid or change the text.
 - `db_connect` reports a storage version mismatch only when DuckDB does. Before, every I/O error, such as a missing folder or a locked file, was reported as one.
-
+- The released binary no longer holds paths of the computer that built it.
 - **Manifest `display_name` — removed literal `&`** (`"DuckDB Documentation & Database"` → `"DuckDB Documentation and Database"`). A literal `&` (ampersand) in `mcpb/manifest.json` `display_name` makes Claude Desktop 1.18286.0's tool-injection layer silently drop the **entire** server from every conversation — handshake + `tools/list` complete but no tool is injected, and nothing surfaces in any log. Root-caused and confirmed by single-variable intervention in the sibling che-ical-mcp (PsychQuant/che-ical-mcp#166); this server carried the same landmine (found via a cross-che-mcps sweep) but is not currently Desktop-installed, so it was pre-emptively fixed before it could impact users.
 
 ## [2.3.0] - 2026-05-29
