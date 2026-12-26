@@ -30,7 +30,9 @@ grep -F "\"version\": \"$VERSION\"" "$MCPB_DIR/manifest.json" >/dev/null || fail
 # and the folders of single architectures only hold what an earlier toolchain has left there.
 echo "[1/4] Building version $VERSION (arm64 + x86_64)..."
 cd "$PROJECT_DIR"
-BUILD=(swift build -c release --arch arm64 --arch x86_64 -j "${JOBS:-$(sysctl -n hw.ncpu)}")
+# DuckDB's C++ code puts the names of its source files into error messages (__FILE__). Without the map they are absolute.
+PATH_MAP="-ffile-prefix-map=$(pwd -P)=."
+BUILD=(swift build -c release --arch arm64 --arch x86_64 -j "${JOBS:-$(sysctl -n hw.ncpu)}" -Xcc "$PATH_MAP" -Xcxx "$PATH_MAP")
 "${BUILD[@]}"
 BUILT_BINARY="$("${BUILD[@]}" --show-bin-path | tail -1)/CheDuckDBMCP"
 
